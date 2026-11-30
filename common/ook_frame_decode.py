@@ -3,9 +3,9 @@
 import math
 from bisect import bisect_left, bisect_right
 from collections import deque
-from itertools import accumulate
+from itertools import accumulate, islice
 
-from common.ook_experiment import HEADER, PAYLOAD_BITS, SYNC_WORD, TRAILING_ZEROS
+from common.ook_experiment import HEADER, PAYLOAD_BITS, SYNC_WORD, THRESHOLD_BITS, TRAILING_ZEROS
 
 
 HEADER_EDGES = (0, *(i for i in range(1, len(HEADER)) if HEADER[i] != HEADER[i-1]), len(HEADER))
@@ -203,16 +203,14 @@ class PayloadDecoder:
 
 
 class BarkerStreamDecoder:
-    """Acquire Barker-13 at unknown arrival time without matching the training field.
+    """Calibrate levels on the training field, then align the frame using Barker-13.
 
-    Four staggered bit grids give at most 1/8 bit of sampling-phase error on an
-    ideal clock. Only the known sync symbols score the candidate grids. A fixed
-    49-symbol history per grid covers sync, payload and trailer; idle time costs
-    no extra memory. The transmitted 16 training symbols remain on the wire.
+    Each of four staggered grids keeps one frame. The decision threshold belongs
+    to that candidate and is retained for its payload and trailer.
     """
 
     PHASES = 4
-    SYMBOLS = len(SYNC_WORD) + PAYLOAD_BITS + len(TRAILING_ZEROS)
+    SYMBOLS = FRAME_BITS
 
     def __init__(self, bit_ms):
         self.bit = bit_ms / 1000
@@ -271,34 +269,47 @@ class BarkerStreamDecoder:
             return None
         _, end, symbols, threshold = self.best
         self.best = None
-        data = symbols[len(SYNC_WORD):]
+        data = symbols[len(HEADER):]
         if any(n == 0 for n, _, _ in data):
             return None
         bits = ''.join('1' if total >= n * threshold else '0' for n, total, _ in data)
         if bits.endswith(TRAILING_ZEROS):
             # Do not accept a second candidate whose sync starts inside this frame.
-            self.eligible_at = end + self.SYMBOLS * self.PHASES
+            self.eligible_at = end + (FRAME_BITS - len(THRESHOLD_BITS)) * self.PHASES
             return bits[:PAYLOAD_BITS]
         return None
 
     @staticmethod
     def _sync_fit(grid):
-        """Use the observed Barker highs/lows to fit level, contrast and phase."""
+        """Fit OFF/ON on the training samples and score only the Barker samples."""
         counts = [0, 0]
         totals = [0., 0.]
-        squares = 0.
-        for bit, (n, total, square) in zip(SYNC_WORD, grid):
+        for bit, (n, total, _) in zip(THRESHOLD_BITS, grid):
             if not n:
                 return None
             level = int(bit)
             counts[level] += n
             totals[level] += total
-            squares += square
-        low, high, residual, variance = header_residual(*counts, *totals, squares, sum(totals))
-        if high - low < MIN_CONTRAST_V or variance <= 0:
+        low, high = (total / n for total, n in zip(totals, counts))
+        if high - low < MIN_CONTRAST_V:
             return None
         threshold = (low + high) / 2
+        # A single bright interval must not stand in for the eight ON symbols.
         if any((total >= n * threshold) != (bit == '1')
-               for bit, (n, total, _) in zip(SYNC_WORD, grid)):
+               for bit, (n, total, _) in zip(THRESHOLD_BITS, grid)):
+            return None
+        count = 0
+        voltage_sum = squares = residual = 0.
+        sync = islice(grid, len(THRESHOLD_BITS), len(HEADER))
+        for bit, (n, total, square) in zip(SYNC_WORD, sync):
+            if not n or (total >= n * threshold) != (bit == '1'):
+                return None
+            expected = high if bit == '1' else low
+            residual += square - 2 * expected * total + n * expected ** 2
+            count += n
+            voltage_sum += total
+            squares += square
+        variance = squares - voltage_sum ** 2 / count
+        if variance <= 0:
             return None
         return max(0., residual) / variance, threshold

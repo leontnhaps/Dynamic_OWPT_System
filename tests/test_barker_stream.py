@@ -40,11 +40,30 @@ class BarkerStreamTests(unittest.TestCase):
                 self.assertEqual(receive(waveform(stream, phase=phase)),
                                  [PAYLOAD, PAYLOAD, f'{180:016b}{35:016b}'])
 
-    def test_only_barker_is_required_for_acquisition(self):
+    def test_missing_or_unusable_training_does_not_acquire(self):
         self.assertEqual(COMMAND, THRESHOLD_BITS + SYNC_WORD + PAYLOAD + TRAILING_ZEROS)
-        self.assertEqual(receive(waveform('10' * 8 + SYNC_WORD + PAYLOAD + TRAILING_ZEROS)),
-                         [PAYLOAD])
-        self.assertEqual(receive(waveform(SYNC_WORD + PAYLOAD + TRAILING_ZEROS)), [PAYLOAD])
+        suffix = SYNC_WORD + PAYLOAD + TRAILING_ZEROS
+        for training in ('', '0' * 16, '10' * 8, '0' * 15 + '1'):
+            with self.subTest(training=training):
+                self.assertEqual(receive(waveform(training + suffix)), [])
+
+    def test_training_threshold_controls_both_sync_and_payload(self):
+        for training_on, sync_on, data_on, expected in (
+            (3.0, 5.0, 2.6, [PAYLOAD]),  # 2.6 V is above the 2 V training midpoint.
+            (5.0, 2.5, 2.5, []),         # Barker highs do not reach the 3 V midpoint.
+        ):
+            with self.subTest(training_on=training_on):
+                levels = ([training_on] * len(THRESHOLD_BITS) + [sync_on] * len(SYNC_WORD)
+                          + [data_on] * (len(PAYLOAD) + len(TRAILING_ZEROS)))
+                signal = [on if bit == '1' else 1.0 for bit, on in zip(COMMAND, levels)]
+                volts = [1.0] * 77 + [v for v in signal for _ in range(BIT_MS)] + [1.0] * 56
+                self.assertEqual(receive((ms / 1000, v) for ms, v in enumerate(volts)), expected)
+
+    def test_single_spike_cannot_calibrate_an_on_level(self):
+        training = [1.0] * 8 + [1.04] * 7 + [1.8]
+        rest = [1.8 if bit == '1' else 1.0 for bit in SYNC_WORD + PAYLOAD + TRAILING_ZEROS]
+        volts = [1.0] * 77 + [v for v in training + rest for _ in range(BIT_MS)] + [1.0] * 56
+        self.assertEqual(receive((ms / 1000, v) for ms, v in enumerate(volts)), [])
 
     def test_rejects_corrupt_sync_tail_partial_frames_and_recovers(self):
         for bit in (19, 22, 28, 61, 64):
