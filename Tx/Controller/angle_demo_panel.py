@@ -26,6 +26,7 @@ RATE_LABELS = {ms: f'{1000/ms:.2f}'.rstrip('0').rstrip('.') + f' bit/s  ({ms} ms
 
 class AngleDemoPanel(ttk.Frame):
     wave = wave_review = draining_rx = None
+    continuous_token = continuous_receipt = None
 
     def __init__(self, parent, app):
         super().__init__(parent, padding=8)
@@ -41,6 +42,7 @@ class AngleDemoPanel(ttk.Frame):
         self.status = tk.StringVar(value='원위치 기준으로 각도를 입력하세요.')
         self.applied = tk.StringVar(self)
         self.verification = tk.StringVar(self)
+        self.listener_status = tk.StringVar(value='상시 수신 상태 미확인')
         self.clear_servo_pose('Rx 미연결')
         row = ttk.Frame(self)
         row.pack(anchor='w', pady=4)
@@ -57,6 +59,11 @@ class AngleDemoPanel(ttk.Frame):
         readout.pack(anchor='w')
         ttk.Label(readout, text='Rx 마지막 확인 명령각').pack(side='left', padx=3)
         ttk.Label(readout, textvariable=self.applied, font='TkHeadingFont').pack(side='left', padx=6)
+        listener = ttk.Frame(self)
+        listener.pack(anchor='w')
+        ttk.Button(listener, text='상시 수신 켜기', command=lambda: self.set_listening(True)).pack(side='left', padx=3)
+        ttk.Button(listener, text='상시 수신 끄기', command=lambda: self.set_listening(False)).pack(side='left')
+        ttk.Label(listener, textvariable=self.listener_status).pack(side='left', padx=6)
         rates = ttk.Frame(self)
         rates.pack(anchor='w', fill='x')
         ttk.Label(rates, text='각도 OOK 속도').pack(side='left', padx=3)
@@ -81,14 +88,15 @@ class AngleDemoPanel(ttk.Frame):
                              ('위 (Tilt −)', 0, -1), ('아래 (Tilt +)', 0, 1)):
             ttk.Button(check, text=axis,
                        command=lambda p=dp, t=dt: self.jog(p, t)).pack(side='left', padx=2)
-        row = ttk.Frame(self.diagnostics)
+        row = ttk.Frame(self)
         row.pack(anchor='w', pady=4)
-        for label, variable, low, high in [('Pan', self.pan, -HOME_PAN, MAX_PAN-HOME_PAN),
-                                           ('Tilt', self.tilt, -HOME_TILT, MAX_TILT-HOME_TILT)]:
+        for label, variable, low, high in [('상대 Pan', self.pan, -HOME_PAN, MAX_PAN-HOME_PAN),
+                                           ('상대 Tilt', self.tilt, -HOME_TILT, MAX_TILT-HOME_TILT)]:
             ttk.Label(row, text=f'{label} ({low}° ~ +{high}°)').pack(side='left', padx=4)
             ttk.Spinbox(row, from_=low, to=high, increment=1, width=6,
                         textvariable=variable).pack(side='left')
         ttk.Button(row, text='전송 (OOK)', command=self.transmit).pack(side='left', padx=6)
+        ttk.Button(row, text='광송신만 (8 ms)', command=lambda: self.transmit(tx_only=True)).pack(side='left')
         ttk.Button(row, text='송신 중지', command=lambda: self.stop('사용자 중지')).pack(side='left', padx=3)
         ttk.Button(row, text='Tx 카메라 다시 준비', command=self.retry_preview).pack(side='left', padx=3)
         ttk.Label(self.diagnostics, text=f'입력 (0°, 0°) = 발판 중앙 · 셀 수직 '
@@ -107,7 +115,43 @@ class AngleDemoPanel(ttk.Frame):
 
     @property
     def optical(self):
-        return self.phase in ('off', 'arming', 'optical')
+        return self.phase in ('off', 'arming', 'optical', 'continuous_tx_off', 'continuous_tx')
+
+    @property
+    def optical_only(self):
+        return self.phase in ('continuous_tx_off', 'continuous_tx')
+
+    def set_listening(self, enabled):
+        if self.phase or self.off_token or self.wave is not None:
+            self.status.set('현재 동작이 끝나면 상시 수신 모드를 변경하세요.')
+            return
+        if self.rx is None or not self.rx.connected:
+            self.status.set('상시 수신을 켜거나 끄려면 Rx SSH를 먼저 연결하세요.')
+            return
+        if enabled == bool(self.continuous_token):
+            self.status.set('Rx가 이미 상시 수신 중입니다.' if enabled else '상시 수신이 이미 꺼져 있습니다.')
+            return
+        self.begin('continuous_start' if enabled else 'continuous_stop')
+        if not enabled:
+            self.token = self.continuous_token
+        try:
+            self.rx.send('continuous_on' if enabled else 'continuous_off', self.token)
+            self.status.set('Rx 상시 수신 모드 응답 대기…')
+        except (OSError, ValueError) as exc:
+            self.stop(str(exc))
+
+    def listener_state(self, token):
+        if token != self.continuous_token:
+            self.continuous_receipt = None
+        self.continuous_token = token
+        if token:
+            self.rate_box.set(RATE_LABELS[BIT_MS])
+            self.rate_box.state(['disabled'])
+            self.rate_box.event_generate('<<ComboboxSelected>>')
+            self.listener_status.set('상시 수신 중 · 125 bit/s · 광명령 대기')
+        else:
+            self.rate_box.state(['!disabled'])
+            self.listener_status.set('상시 수신 꺼짐')
 
     def record(self, event):
         try:
@@ -145,6 +189,8 @@ class AngleDemoPanel(ttk.Frame):
             self.status.set('Tx 연결 및 카메라 준비 중…')
 
     def ready_rx(self):
+        if self.continuous_token:
+            raise ValueError('이 Rx 작업을 하려면 상시 수신 끄기를 먼저 누르세요.')
         if self.rx is None or not self.rx.connected:
             raise ValueError('먼저 Rx SSH를 연결하세요.')
 
@@ -195,6 +241,8 @@ class AngleDemoPanel(ttk.Frame):
             self.stop('서보 점검 중지 · 다음 동작을 취소했습니다.')
 
     def selected_period(self):
+        if self.continuous_token:
+            return BIT_MS
         index = self.rate_box.current()
         if index < 0:
             raise ValueError('목록에서 실험한 각도 OOK 속도를 선택하세요.')
@@ -204,11 +252,13 @@ class AngleDemoPanel(ttk.Frame):
         return dict(method='manual', rx_ssh_target=self.target.get().strip(),
                     pan=self.goal[0], tilt=self.goal[1])
 
-    def transmit(self):
+    def transmit(self, *, tx_only=False):
         if self.phase:
             return
+        tx_only = tx_only or bool(self.continuous_token)
         try:
-            self.ready_rx()
+            if not tx_only:
+                self.ready_rx()
             if self.wave is not None:
                 raise ValueError('이전 송신의 Rx 파형을 저장하고 있습니다.')
             if self.off_token:
@@ -226,6 +276,15 @@ class AngleDemoPanel(ttk.Frame):
                 raise ValueError('광신호 전송에는 실제 Tx 연결이 필요합니다.')
             self.goal = (pan, tilt)
             self.tx_payload = payload_from_frame(self.bits)
+            if tx_only:
+                self.begin('continuous_tx_off')
+                self.bit_ms = BIT_MS
+                self.record(dict(event='optical_only_requested', token=self.token, tx_frame_bits=self.bits,
+                                 bit_ms=BIT_MS, pan=pan, tilt=tilt))
+                self.status.set('광송신만 · Tx OFF 확인 중…')
+                if not self.app.send(dict(cmd='laser', value=0, request_id=self.token)):
+                    self.stop('Tx OFF 요청 실패')
+                return
             self.frame_check = self.decoded_payload = self.decoded_pose = self.write_pose = self.servo_rows = None
             self.tx_done = self.rx_done = self.commit_sent = False
             self.bit_ms = self.selected_period()
@@ -271,13 +330,13 @@ class AngleDemoPanel(ttk.Frame):
             self.stop(str(exc))
 
     def stop(self, reason):
-        optical, old_token = self.optical, self.token
+        optical, tx_only, old_token = self.optical, self.optical_only, self.token
         if (self.phase in ('check_home', 'check_jog', 'home', 'bench_home')
                 or (self.phase == 'optical' and self.commit_sent)):
             self.clear_servo_pose('마지막 명령 미확인 · 원위치 (SSH)로 다시 확인하세요.')
         self.phase = self.token = None  # Late ACKs must not dispatch a frame.
         if optical:
-            if self.rx is not None and self.rx.connected:
+            if not tx_only and self.rx is not None and self.rx.connected:
                 try:
                     self.rx.send('cancel', old_token)
                 except OSError:
@@ -289,7 +348,7 @@ class AngleDemoPanel(ttk.Frame):
         if old_token:
             self.record(dict(event='stopped', token=old_token, reason=reason))
         self.status.set(reason)
-        if optical:
+        if optical and not tx_only:
             self.log_verification(old_token, False, reason)
 
     def show_verification(self):
@@ -376,6 +435,39 @@ class AngleDemoPanel(ttk.Frame):
             self.rx_status.set('Rx SSH 연결됨')
             self.clear_servo_pose('원위치 또는 두 축 확인을 눌러 시작하세요.')
             self.verification.set('')
+            if 'continuous_active' in event:
+                self.listener_state(event.get('continuous_token') if event['continuous_active'] else None)
+            return
+        if kind in ('continuous_started', 'continuous_stopped'):
+            token = event['token']
+            if kind == 'continuous_stopped' and token != self.continuous_token:
+                return
+            if self.phase in ('continuous_start', 'continuous_stop') and self.token == token:
+                self.phase = self.token = None
+            self.listener_state(token if kind == 'continuous_started' else None)
+            if kind == 'continuous_started':
+                self.clear_servo_pose('새 광명령 수신 대기')
+                self.verification.set('')
+            self.status.set('Rx가 레이저 명령을 기다립니다.' if self.continuous_token else 'Rx 상시 수신을 껐습니다.')
+            return
+        if kind == 'continuous_applied':
+            if event['token'] != self.continuous_token:
+                return
+            stamp = event['rx_monotonic_ns']
+            if self.continuous_receipt is not None and stamp < self.continuous_receipt:
+                return
+            self.continuous_receipt = stamp
+            self.applied_pose(event['pan'], event['tilt'])
+            self.listener_status.set(f'상시 수신 중 · 마지막 광복호·서보 쓰기  '
+                                     f'Pan {event["pan"]}°  Tilt {event["tilt"]}°')
+            return
+        if kind == 'error' and self.continuous_token and event.get('token') == self.continuous_token:
+            if event.get('continuous_active') is False:
+                self.listener_state(None)
+                self.clear_servo_pose('상시 수신 오류')
+            if self.phase == 'continuous_stop':
+                self.phase = self.token = None
+            self.status.set('Rx 상시 수신 · ' + event.get('message', '오류'))
             return
         if kind == 'error' and not event.get('token'):
             self.stop('Rx 오류 · ' + event.get('message', ''))
@@ -425,13 +517,7 @@ class AngleDemoPanel(ttk.Frame):
                     self.bit_ms, DECODE_SAMPLE_MS, DECODE_SAMPLE_MS, 3, 0x40, SAMPLE_CONFIG):
                 self.stop('Rx가 확인한 각도 OOK 속도 또는 INA219 설정이 요청과 다릅니다.')
                 return
-            self.app.ook.check_ready()
-            self.phase = 'optical'
-            self.deadline = time.monotonic() + 9 + len(self.bits) * self.bit_ms / 1000
-            self.status.set('OOK 전송 중 · Rx 전압 기록 중')
-            if not self.app.send(dict(cmd='laser_pattern', request_id=self.token,
-                                      bits=self.bits, bit_ms=self.bit_ms, repeats=1)):
-                self.stop('광프레임 송신 요청 실패')
+            self.start_pattern('optical')
         elif kind == 'decoded' and self.phase == 'optical':
             if not self.tx_done:
                 self.stop('Tx 송신 완료와 Rx 전압 기록 종료 요청 전에 복호 응답이 도착했습니다.')
@@ -477,6 +563,8 @@ class AngleDemoPanel(ttk.Frame):
             self.finish_if_confirmed()
 
     def verification_timeout(self):
+        if self.optical_only:
+            return '광송신만 · Tx 송신 또는 OFF 응답 시간 초과'
         if self.commit_sent:
             return '적용 승인 후 Rx 두 축의 서보 쓰기 응답 시간 초과'
         if self.phase == 'optical':
@@ -492,6 +580,15 @@ class AngleDemoPanel(ttk.Frame):
             self.log_verification(self.token, True, '')
             self.phase = self.token = None
             self.status.set('OOK 수신 성공 · Rx 광복호 및 서보 명령 적용 확인')
+
+    def start_pattern(self, phase):
+        self.app.ook.check_ready()
+        self.phase = phase
+        self.deadline = time.monotonic() + 9 + len(self.bits) * self.bit_ms / 1000
+        self.status.set('8 ms 광명령 송신 중' if self.optical_only else 'OOK 전송 중 · Rx 전압 기록 중')
+        if not self.app.send(dict(cmd='laser_pattern', request_id=self.token,
+                                  bits=self.bits, bit_ms=self.bit_ms, repeats=1)):
+            self.stop('광프레임 송신 요청 실패')
 
     def event(self, event):
         if self.off_token and event.get('event') == 'ready':
@@ -522,16 +619,19 @@ class AngleDemoPanel(ttk.Frame):
                 self.wave.tx_event(event)
             if kind == 'error':
                 self.stop('Tx 오류 · ' + event.get('message', ''))
-            elif kind == 'laser' and self.phase == 'off':
+            elif kind == 'laser' and self.phase in ('off', 'continuous_tx_off'):
                 if event.get('laser_gpio_level') != 0:
                     self.stop('Tx OFF 응답을 확인하지 못했습니다.')
+                    return
+                if self.optical_only:
+                    self.start_pattern('continuous_tx')
                     return
                 self.phase = 'arming'
                 self.deadline = time.monotonic() + 5
                 self.rx.arm_angle(self.token, self.bit_ms)
                 self.arm_sent = True
                 self.status.set('Rx 광수신 준비 중…')
-            elif kind == 'laser_pattern' and self.phase == 'optical' and event.get('state') != 'started':
+            elif kind == 'laser_pattern' and self.phase in ('optical', 'continuous_tx') and event.get('state') != 'started':
                 off = event.get('off_call_done_ms')
                 if (event.get('state') != 'completed' or event.get('simulated') is not False
                         or type(off) not in (int, float) or not math.isfinite(off) or off < len(self.bits) * self.bit_ms
@@ -545,7 +645,10 @@ class AngleDemoPanel(ttk.Frame):
                                or row['level'] != int(bit) for i, (row, bit) in enumerate(zip(trace, self.bits)))):
                     self.stop('Tx GPIO 비트 기록과 요청한 프레임이 다릅니다.')
                     return
-                if not self.tx_done:
+                if self.optical_only:
+                    self.phase = self.token = None
+                    self.status.set('Tx 광명령 전송 완료 · Rx 수신각은 SSH 연결 시 별도 표시')
+                elif not self.tx_done:
                     self.tx_done = True
                     if self.wave.end_received:
                         self.stop('Tx 송신 완료 확인 전에 Rx 전압 기록이 이미 종료되었습니다.')
@@ -605,11 +708,14 @@ class AngleDemoPanel(ttk.Frame):
                 self.stop(str(exc))
             if self.rx.terminal_error:
                 detail = self.rx.terminal_error
-                self.stop(f'Rx SSH 연결 종료 · {detail}')
+                if not self.optical_only and (not self.continuous_token or self.phase == 'continuous_stop'):
+                    self.stop(f'Rx SSH 연결 종료 · {detail}')
                 self.rx_status.set(detail)
                 self.rx.close()
                 self.rx = None
                 self.clear_servo_pose('SSH 연결 종료')
+                if self.continuous_token:
+                    self.listener_status.set('상시 수신 · SSH 관측 끊김 · 재연결하면 마지막 수신각을 표시합니다.')
         if self.wave is not None and self.wave_outcome is not None and (
                 not self.rx or time.monotonic() >= self.drain_until):
             self.finish_wave()
@@ -635,3 +741,5 @@ class AngleDemoPanel(ttk.Frame):
             self.rx = None
             self.clear_servo_pose('Rx 미연결')
             self.rx_status.set('Rx 미연결')
+            if self.continuous_token:
+                self.listener_status.set('상시 수신 · SSH 미연결')

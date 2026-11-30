@@ -57,6 +57,92 @@ class ReceiverTests(unittest.TestCase):
     def jog(self, pan_step, tilt_step):
         self.rx.command(dict(cmd='jog', token='J', pan_step=pan_step, tilt_step=tilt_step))
 
+    def continuous_samples(self, bits):
+        for bit in bits:
+            self.samples(bit)
+            # Advance simulated hardware time independently of the OS thread scheduler.
+            self.rx.continuous_worker.batches.join()
+            self.rx.tick()
+
+    def test_continuous_mode_moves_from_optical_payloads_without_per_frame_commands(self):
+        self.rx.command(dict(cmd='continuous_on', token='listen'))
+        self.assertEqual(self.events[0], dict(kind='continuous_started', token='listen', bit_ms=8,
+                                              sample_ms=1, interval_ms=1, bus=3, address=0x40,
+                                              config=SAMPLE_CONFIG))
+        # The old arm timeout must not apply; no light and no angle request arrived.
+        self.now += LISTEN_NS * 5
+        self.continuous_samples('0' * 70)
+        self.bus.write.assert_not_called()
+        frames = [encode_angles(103, 20), encode_angles(0, 35), encode_angles(0, 35)]
+        self.continuous_samples(''.join(frames) + '0000')
+        events = self.events[1:]
+        self.assertEqual([ev['kind'] for ev in events], ['continuous_applied'] * 3)
+        for event, frame, pose in zip(events, frames, [(103, 20), (0, 35), (0, 35)]):
+            self.assertEqual(event['rx_payload_bits'], payload_from_frame(frame))
+            self.assertEqual((event['pan'], event['tilt']), pose)
+            self.assertEqual(event['token'], 'listen')
+            self.assertEqual([row[2:6] for row in event['servo_writes']],
+                             [[i, angle, '', 'continuous_applied'] for i, angle in enumerate(pose)])
+        timestamps = [ev['rx_monotonic_ns'] for ev in events]
+        self.assertEqual(sorted(set(timestamps)), timestamps)
+        self.assertTrue(self.rx.continuous_active)
+
+    def test_continuous_mode_ignores_invalid_range_and_saturated_sync_then_recovers(self):
+        self.rx.command(dict(cmd='continuous_on', token='s'))
+        self.continuous_samples('0000' + make_frame('1' * 32) + '00')
+        frame = encode_angles(61, 23)
+        self.continuous_samples(frame[:22])
+        self.sensor.registers[BUS_VOLTAGE] = 8191 << 3
+        self.now += 1_000_000
+        self.rx.tick()
+        self.continuous_samples(frame[22:] + '00')
+        self.bus.write.assert_not_called()
+        self.continuous_samples(frame + '00')
+        self.assertEqual([ev['kind'] for ev in self.events], ['continuous_started', 'continuous_applied'])
+        self.assertEqual(self.rx.last_pose, (61, 23))
+
+    def test_continuous_mode_rejects_competitors_and_only_stops_with_its_token(self):
+        self.rx.command(dict(cmd='continuous_on', token='s'))
+        for op in ('arm', 'finish_angle', 'commit', 'home', 'measure', 'start', 'stop',
+                   'cancel', 'move_xyz', 'jog', 'continuous_on', 'continuous_off'):
+            with self.subTest(op=op), self.assertRaises(CaptureConflict):
+                self.rx.command(dict(cmd=op, token='other'))
+        self.bus.write.assert_not_called()
+        self.rx.command(dict(cmd='continuous_off', token='s'))
+        self.assertFalse(self.rx.continuous_active)
+        self.assertFalse(self.sensor_open)
+        self.assertEqual(self.events[-1], dict(kind='continuous_stopped', token='s'))
+        self.assertEqual(self.sensor.registers[CONFIG], 0x399F)
+        self.arm()
+        with self.assertRaises(CaptureConflict):
+            self.rx.command(dict(cmd='continuous_on', token='overlap'))
+        self.assertEqual(self.rx.token, 'T')
+
+    def test_continuous_rx_survives_monitor_eof_when_hosted_by_daemon(self):
+        self.rx.command(dict(cmd='continuous_on', token='s'))
+        self.continuous_samples('0000' + encode_angles(40, 10)[:25])
+        with patch('Rx.angle_demo.select.select', return_value=([123], [], [])), patch(
+                'Rx.angle_demo.os.read', return_value=b''):
+            serve(self.rx, 123, Mock(pending=False), keep_continuous=True)
+        self.assertTrue(self.rx.continuous_active)
+        self.assertTrue(self.sensor_open)
+        self.continuous_samples(encode_angles(40, 10)[25:] + '0000')
+        self.assertEqual(self.rx.last_pose, (40, 10))
+
+    def test_malformed_observers_leave_active_listener_and_partial_frame_intact(self):
+        self.rx.command(dict(cmd='continuous_on', token='s'))
+        frame = encode_angles(39, 18)
+        self.continuous_samples('00' + frame[:26])
+        for chunks in ([b'not json\n'], [b'[' * 1800 + b']' * 1800 + b'\n'],
+                       [b'x' * 4096, b'x'], [b'x' * 4096, b'x\n']):
+            with self.subTest(lengths=[len(chunk) for chunk in chunks]), patch(
+                    'Rx.angle_demo.select.select', return_value=([123], [], [])), patch(
+                    'Rx.angle_demo.os.read', side_effect=[*chunks, b'']):
+                serve(self.rx, 123, Mock(pending=False), keep_continuous=True)
+                self.assertEqual(self.rx.token, 's')
+        self.continuous_samples(frame[26:] + '00')
+        self.assertEqual(self.rx.last_pose, (39, 18))
+
     def test_jog_uses_both_last_commanded_axes_and_returns_write_records(self):
         with self.assertRaisesRegex(ValueError, '원위치'):
             self.jog(1, 0)

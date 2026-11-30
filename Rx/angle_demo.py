@@ -1,10 +1,13 @@
-"""Decode one manually armed optical angle command on the Rx Pi."""
+"""Receive optical angle commands and run coordinated measurements on the Rx Pi."""
 
 import json
 import os
+import queue
 import select
 import signal
+import socket
 import sys
+import threading
 import time
 from collections import deque
 from contextlib import ExitStack, contextmanager
@@ -13,7 +16,7 @@ from common.angle_demo import (BIT_MS, DECODE_SAMPLE_MS, FRAME_LEN, HOME_PAN, HO
                                MIN_VOLTAGE_SAMPLES, MAX_VOLTAGE_GAP_NS, VOLTAGE_SAMPLE_MS,
                                VOLTAGE_SETTLE_NS, VOLTAGE_WINDOW_NS, decode_angles, validate_angles,
                                validate_angle_bit_ms, validate_jog)
-from common.ook_frame_decode import PayloadDecoder, decode_captured_frame
+from common.ook_frame_decode import BarkerStreamDecoder, PayloadDecoder, decode_captured_frame
 from Rx.arc_bench import PanTilt, i2c_bus
 from Rx.ina219_ook_stream import INA219, JsonPipe, NS_PER_MS, Sampler
 
@@ -39,6 +42,65 @@ class CaptureConflict(ValueError):
     """Reject a competing command without interrupting the active capture."""
 
 
+class ContinuousDecodeWorker:
+    """Keep the periodic sensor loop independent of Barker search and its backlog."""
+
+    def __init__(self):
+        self.batches = queue.Queue(maxsize=16)
+        self.results = queue.SimpleQueue()
+        self.batch = []
+        self.reset_next = False
+        self.stopping = threading.Event()
+        self.thread = threading.Thread(target=self._decode, name='barker-decoder', daemon=True)
+        self.thread.start()
+
+    def sample(self, timestamp, code):
+        self.batch.append((timestamp, code))
+        if len(self.batch) < 8:
+            return
+        batch, self.batch = self.batch, []
+        try:
+            self.batches.put_nowait((self.reset_next, batch))
+            self.reset_next = False
+        except queue.Full:
+            # Skip a complete batch rather than delay an INA219 read. The next
+            # batch explicitly breaks synchronization across the missing data.
+            self.reset_next = True
+
+    def _decode(self):
+        try:
+            decoder = None
+            while not self.stopping.is_set():
+                work = self.batches.get()
+                try:
+                    if work is None:
+                        return
+                    reset, samples = work
+                    if reset:
+                        decoder = None
+                    for timestamp, code in samples:
+                        if code == 8191:
+                            decoder = None
+                            continue
+                        if decoder is None:
+                            decoder = BarkerStreamDecoder(BIT_MS)
+                        payload = decoder.feed(timestamp / 1e9, code * .004)
+                        if payload is not None:
+                            self.results.put((timestamp, payload))
+                finally:
+                    self.batches.task_done()
+        except Exception as exc:
+            self.results.put(exc)
+
+    def close(self):
+        self.stopping.set()
+        try:
+            self.batches.put_nowait(None)
+        except queue.Full:
+            pass  # The worker already has work available and will see stopping.
+        self.thread.join()
+
+
 class Receiver:
     def __init__(self, servos, emit, sensor_context=open_sensor, clock=time.monotonic_ns):
         self.servos = servos
@@ -48,6 +110,7 @@ class Receiver:
         self.resources = None
         self.sampler = None
         self.decoder = None
+        self.continuous_worker = None
         self.pending_payload = None
         self.angle_rows = None
         self.finish_after_ns = None
@@ -59,12 +122,17 @@ class Receiver:
         self.servo_touched = False
         self.last_pose = None
 
+    @property
+    def continuous_active(self):
+        return self.continuous_worker is not None
+
     def disarm(self):
         resources, self.resources = self.resources, None
         token, rows = self.token, self.angle_rows
         self.angle_rows = None
         self.finish_after_ns = None
         self.sampler = self.decoder = self.token = None
+        self.continuous_worker = None
         self.pending_payload = None
         self.armed = False
         self.expires = None
@@ -80,7 +148,10 @@ class Receiver:
                 self.emit(kind='angle_samples_end', token=token, count=len(rows))
 
     def command(self, cmd):
-        if self.sampler is not None and self.expires is None:
+        if self.continuous_active:
+            if cmd != {'cmd': 'continuous_off', 'token': self.token}:
+                raise CaptureConflict('Rx 상시 수신 중입니다. 해당 수신 모드를 먼저 종료하세요.')
+        elif self.sampler is not None and self.expires is None:
             if cmd != {'cmd': 'stop', 'token': self.token}:
                 raise CaptureConflict('속도 측정 중입니다. 해당 측정 ID의 stop 명령이 필요합니다.')
         if not isinstance(cmd, dict):
@@ -102,7 +173,7 @@ class Receiver:
         token = cmd['token']
         if not isinstance(token, str) or not 1 <= len(token) <= 128:
             raise ValueError('Expected a request token.')
-        if op in ('arm', 'measure', 'start'):
+        if op in ('arm', 'measure', 'start', 'continuous_on'):
             if self.token is not None:
                 raise CaptureConflict('Rx가 이미 수신 또는 전압 측정 중입니다.')
             with ExitStack() as stack:
@@ -110,10 +181,14 @@ class Receiver:
                 callback = self.emit if op == 'start' else self.on_sample
                 sampler = Sampler(sensor, 3, 0x40, callback, self.clock)
                 stack.callback(sampler.stop)
-                interval_ms = cmd.get('interval_ms', DECODE_SAMPLE_MS if op == 'arm' else VOLTAGE_SAMPLE_MS)
+                interval_ms = cmd.get('interval_ms', DECODE_SAMPLE_MS if op in ('arm', 'continuous_on')
+                                      else VOLTAGE_SAMPLE_MS)
                 sampler.command(dict(cmd='start', token=token, interval_ms=interval_ms))
                 now = self.clock()
-                if op == 'arm':
+                if op == 'continuous_on':
+                    self.continuous_worker = ContinuousDecodeWorker()
+                    stack.callback(self.continuous_worker.close)
+                elif op == 'arm':
                     self.angle_bit_ms = bit_ms
                     if 'bit_ms' in cmd:
                         self.angle_rows = []
@@ -129,6 +204,14 @@ class Receiver:
                     self.voltage_count = 0
                 self.sampler, self.token = sampler, token
                 self.resources = stack.pop_all()
+            if op == 'continuous_on':
+                self.emit(kind='continuous_started', token=token, bit_ms=BIT_MS, sample_ms=interval_ms,
+                          **self.sampler_settings)
+        elif op == 'continuous_off':
+            if not self.continuous_active:
+                raise CaptureConflict('현재 상시 수신 모드가 아닙니다.')
+            self.disarm()
+            self.emit(kind='continuous_stopped', token=token)
         elif op == 'finish_angle':
             if token != self.token or self.angle_rows is None or not self.armed:
                 raise CaptureConflict('종료할 각도 OOK 수신 요청이 없습니다.')
@@ -208,6 +291,9 @@ class Receiver:
             return
         if sample['kind'] != 'sample' or self.token is None:
             return
+        if self.continuous_active:
+            self.continuous_worker.sample(sample['rx_monotonic_ns'], sample['bus_raw'])
+            return
         if self.window_start_ns is not None:
             t = sample['rx_monotonic_ns']
             if self.window_start_ns <= t < self.expires:
@@ -286,27 +372,54 @@ class Receiver:
             self.timeout()
         elif self.sampler is not None:
             self.sampler.sample_due()
+            if self.continuous_active:
+                try:
+                    received = self.continuous_worker.results.get_nowait()
+                except queue.Empty:
+                    return
+                if isinstance(received, Exception):
+                    raise ValueError(f'상시 OOK 복호기 오류: {received}') from received
+                timestamp, payload = received
+                pan, tilt = decode_angles(payload)
+                try:
+                    validate_angles(pan, tilt)
+                except ValueError:
+                    return  # Out-of-range optical words do not interrupt listening.
+                self.move(pan, tilt, 'continuous_applied', self.token,
+                          rx_payload_bits=payload, rx_monotonic_ns=timestamp)
+                return
             if self.finish_after_ns is not None and self.angle_rows[-1][1] >= self.finish_after_ns:
                 self.finish_angle()
 
 
-def serve(receiver, input_fd, output):
+def serve(receiver, input_fd, output, *, keep_continuous=False, listener=None, accept_observer=None):
     pending = bytearray()
+    read = input_fd.recv if isinstance(input_fd, socket.socket) else lambda n: os.read(input_fd, n)
+    inputs = [input_fd] if listener is None else [input_fd, listener]
     output.emit(kind='ready')
     try:
         while True:
             output.flush()
             writable = [output.fd] if output.pending else []
-            readable, _, _ = select.select([input_fd], writable, [], receiver.wait_seconds())
-            if readable:
-                chunk = os.read(input_fd, 4096)
+            readable, _, _ = select.select(inputs, writable, [], receiver.wait_seconds())
+            if listener is not None and listener in readable:
+                replacement = accept_observer()
+                if replacement is not None:
+                    return replacement
+            if input_fd in readable:
+                chunk = read(4096)
                 if not chunk:
                     return
                 pending.extend(chunk)
-                while b'\n' in pending:
-                    line, _, pending = pending.partition(b'\n')
+                while pending:
+                    line, separator, remainder = pending.partition(b'\n')
                     if len(line) > 4096:
+                        if keep_continuous and receiver.continuous_active:
+                            return  # Drop this observer without touching the independent receiver.
                         raise ValueError('Oversized Rx command.')
+                    if not separator:
+                        break
+                    pending = remainder
                     token = None
                     try:
                         cmd = json.loads(line)
@@ -314,22 +427,25 @@ def serve(receiver, input_fd, output):
                         receiver.command(cmd)
                     except CaptureConflict as exc:
                         output.emit(kind='error', token=token, message=str(exc))
-                    except (ValueError, OSError) as exc:
+                    except (ValueError, OSError, RecursionError) as exc:
+                        if keep_continuous and receiver.continuous_active:
+                            return
                         receiver.disarm()
                         output.emit(kind='error', token=token, message=str(exc))
-                if len(pending) > 4096:
-                    raise ValueError('Oversized Rx command.')
             token = receiver.token
+            was_continuous = receiver.continuous_active
             try:
                 receiver.tick()
             except (ValueError, OSError) as exc:
                 receiver.disarm()
-                output.emit(kind='error', token=token, message=str(exc))
+                state = {'continuous_active': False} if was_continuous else {}
+                output.emit(kind='error', token=token, message=str(exc), **state)
     finally:
-        try:
-            receiver.disarm()
-        finally:
-            receiver.release_servos()
+        if not (keep_continuous and receiver.continuous_active):
+            try:
+                receiver.disarm()
+            finally:
+                receiver.release_servos()
 
 
 def main():

@@ -5,7 +5,7 @@ from bisect import bisect_left, bisect_right
 from collections import deque
 from itertools import accumulate
 
-from common.ook_experiment import HEADER, PAYLOAD_BITS, TRAILING_ZEROS
+from common.ook_experiment import HEADER, PAYLOAD_BITS, SYNC_WORD, TRAILING_ZEROS
 
 
 HEADER_EDGES = (0, *(i for i in range(1, len(HEADER)) if HEADER[i] != HEADER[i-1]), len(HEADER))
@@ -200,3 +200,105 @@ class PayloadDecoder:
         # Permit a subsequent complete frame but never report overlapping fits of this one.
         self.next_check = t_seconds + 3*bit
         return observed[len(HEADER):len(HEADER)+PAYLOAD_BITS]
+
+
+class BarkerStreamDecoder:
+    """Acquire Barker-13 at unknown arrival time without matching the training field.
+
+    Four staggered bit grids give at most 1/8 bit of sampling-phase error on an
+    ideal clock. Only the known sync symbols score the candidate grids. A fixed
+    49-symbol history per grid covers sync, payload and trailer; idle time costs
+    no extra memory. The transmitted 16 training symbols remain on the wire.
+    """
+
+    PHASES = 4
+    SYMBOLS = len(SYNC_WORD) + PAYLOAD_BITS + len(TRAILING_ZEROS)
+
+    def __init__(self, bit_ms):
+        self.bit = bit_ms / 1000
+        if not math.isfinite(self.bit) or self.bit <= 0:
+            raise ValueError('Invalid bit period.')
+        self.last_sample = None
+
+    def _restart(self, t):
+        self.origin = t
+        self.index = 0
+        self.partial = [0, 0., 0.]
+        self.quarters = deque(maxlen=self.PHASES)
+        self.grids = [deque(maxlen=self.SYMBOLS) for _ in range(self.PHASES)]
+        self.best = None
+        self.choose_at = 0
+        self.eligible_at = 0
+
+    def feed(self, t_seconds, volts):
+        if not math.isfinite(t_seconds) or not math.isfinite(volts):
+            raise ValueError('Invalid INA219 time or voltage.')
+        if self.last_sample is not None and t_seconds <= self.last_sample:
+            raise ValueError('Rx timestamps must increase.')
+        if self.last_sample is None or t_seconds - self.last_sample > self.bit:
+            self._restart(t_seconds)
+        self.last_sample = t_seconds
+        index = math.floor((t_seconds - self.origin) * self.PHASES / self.bit)
+        payload = None
+        while self.index < index:
+            self.index += 1
+            result = self._end_quarter()
+            if result is not None:
+                payload = result
+        self.partial[0] += 1
+        self.partial[1] += volts
+        self.partial[2] += volts * volts
+        return payload
+
+    def _end_quarter(self):
+        self.quarters.append(self.partial)
+        self.partial = [0, 0., 0.]
+        if len(self.quarters) < self.PHASES:
+            return None
+        grid = self.grids[self.index % self.PHASES]
+        grid.append(tuple(map(sum, zip(*self.quarters))))
+        if len(grid) < self.SYMBOLS or self.index < self.eligible_at:
+            return None
+
+        candidate = self._sync_fit(grid)
+        if candidate is not None:
+            score, threshold = candidate
+            if self.best is None:
+                self.choose_at = self.index + self.PHASES - 1
+            if self.best is None or score < self.best[0]:
+                self.best = (score, self.index, tuple(grid), threshold)
+        if self.best is None or self.index < self.choose_at:
+            return None
+        _, end, symbols, threshold = self.best
+        self.best = None
+        data = symbols[len(SYNC_WORD):]
+        if any(n == 0 for n, _, _ in data):
+            return None
+        bits = ''.join('1' if total >= n * threshold else '0' for n, total, _ in data)
+        if bits.endswith(TRAILING_ZEROS):
+            # Do not accept a second candidate whose sync starts inside this frame.
+            self.eligible_at = end + self.SYMBOLS * self.PHASES
+            return bits[:PAYLOAD_BITS]
+        return None
+
+    @staticmethod
+    def _sync_fit(grid):
+        """Use the observed Barker highs/lows to fit level, contrast and phase."""
+        counts = [0, 0]
+        totals = [0., 0.]
+        squares = 0.
+        for bit, (n, total, square) in zip(SYNC_WORD, grid):
+            if not n:
+                return None
+            level = int(bit)
+            counts[level] += n
+            totals[level] += total
+            squares += square
+        low, high, residual, variance = header_residual(*counts, *totals, squares, sum(totals))
+        if high - low < MIN_CONTRAST_V or variance <= 0:
+            return None
+        threshold = (low + high) / 2
+        if any((total >= n * threshold) != (bit == '1')
+               for bit, (n, total, _) in zip(SYNC_WORD, grid)):
+            return None
+        return max(0., residual) / variance, threshold

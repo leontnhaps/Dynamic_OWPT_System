@@ -6,6 +6,7 @@ import json
 import os
 import select
 import signal
+import socket
 import sys
 import time
 from contextlib import contextmanager
@@ -140,7 +141,12 @@ class JsonPipe:
     """Nonblocking output keeps a slow SSH reader from changing the ADC cadence."""
     def __init__(self, output_fd):
         self.fd = output_fd
-        os.set_blocking(output_fd, False)
+        if isinstance(output_fd, socket.socket):
+            output_fd.setblocking(False)
+            self.write = output_fd.send
+        else:
+            os.set_blocking(output_fd, False)
+            self.write = lambda data: os.write(output_fd, data)
         self.pending = bytearray()
 
     def emit(self, **event):
@@ -152,7 +158,7 @@ class JsonPipe:
     def flush(self):
         if self.pending:
             try:
-                count = os.write(self.fd, self.pending)
+                count = self.write(self.pending)
             except BlockingIOError:
                 return
             del self.pending[:count]

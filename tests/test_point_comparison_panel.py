@@ -59,6 +59,23 @@ class StationaryPointFlow(unittest.TestCase):
         if p.run and p.run.trial_folder:
             p.stop('test end')
 
+    def test_station_xyz_uses_optical_only_without_rx_ssh_or_measurement_credit(self):
+        p = self.panel
+        p.continuous_token = 'enabled'
+        p.rx = None
+        p.move_to('xyz')
+        token = p.token
+        bits = encode_angles(103, 24)
+        self.assertEqual(p.phase, 'continuous_tx_off', p.status.get())
+        self.assertTrue(p.allows_pattern(token))
+        p.event(dict(event='laser', request_id=token, laser_gpio_level=0))
+        p.app.send.assert_called_with(dict(cmd='laser_pattern', request_id=token, bits=bits, bit_ms=8, repeats=1))
+        p.event(completed_pattern(token, bits))
+        self.assertIsNone(p.phase)
+        self.assertIsNone(p.method)
+        self.assertIsNone(p.last_servo_pose)
+        self.assertIsNone(p.pose_method)
+
     def home(self):
         p = self.panel
         p.home()

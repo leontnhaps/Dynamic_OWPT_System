@@ -118,11 +118,12 @@ class PointComparisonPanel(AngleDemoPanel):
         if self.phase or self.off_token:
             raise ValueError('현재 동작과 응답 확인이 끝나면 조작할 수 있습니다.')
 
-    def ready_action(self):
+    def ready_action(self, *, optical=False):
         self.ready_tx_motion()
         if self.tx_controls and self.tx_controls.busy:
             raise ValueError('Tx 조작 응답을 기다려 주세요.')
-        self.ready_rx()
+        if not (optical and self.continuous_token):
+            self.ready_rx()
 
     def check_axis(self, axis, offset):
         if self.phase or self.off_token:
@@ -262,7 +263,7 @@ class PointComparisonPanel(AngleDemoPanel):
     def move_to(self, method):
         started = False
         try:
-            self.ready_action()
+            self.ready_action(optical=True)
             if self.wave is not None:
                 raise ValueError('이전 송신의 Rx 파형을 저장하고 있습니다.')
             if self.tx_controls.light_level():
@@ -297,10 +298,11 @@ class PointComparisonPanel(AngleDemoPanel):
         self.tilt.set(str(tilt-HOME_TILT))
         self.phase = None
         super().transmit()
-        if self.phase != 'off':
+        if self.phase not in ('off', 'continuous_tx_off'):
             raise ValueError(self.status.get())
         self.run.log_station(dict(event='optical_angle_command', token=self.token, method=self.method,
-                                  pan=pan, tilt=tilt, bit_ms=self.bit_ms, waveform_folder=str(self.wave.folder)))
+                                  pan=pan, tilt=tilt, bit_ms=self.bit_ms, tx_only=self.optical_only,
+                                  waveform_folder=str(self.wave.folder) if self.wave else None))
 
     def waveform_context(self):
         context = super().waveform_context()
@@ -309,7 +311,7 @@ class PointComparisonPanel(AngleDemoPanel):
                            station_folder=str(self.run.folder))
         return context
 
-    def transmit(self):
+    def transmit(self, *, tx_only=False):
         if self.phase or self.off_token:
             self.status.set('현재 동작이 끝나면 전송할 수 있습니다.')
             return
@@ -317,7 +319,7 @@ class PointComparisonPanel(AngleDemoPanel):
             self.status.set('Laser OFF 및 Tx 응답 확인 후 전송하세요.')
             return
         self.pose_method = self.pose_source = self.pose_frame = None
-        super().transmit()
+        super().transmit(tx_only=tx_only)
 
     def applied_pose(self, pan, tilt):
         super().applied_pose(pan, tilt)
@@ -475,7 +477,10 @@ class PointComparisonPanel(AngleDemoPanel):
                     if self.phase in ('light_before', 'light_after'):
                         self.receive_light(event)
                     return
+            was_optical_only = self.optical_only
             super().event(event)
+            if was_optical_only and self.phase is None:
+                self.method = None
         except (ValueError, OSError) as exc:
             self.stop(str(exc))
 

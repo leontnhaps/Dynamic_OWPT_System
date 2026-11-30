@@ -12,6 +12,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from Tx.Controller.demo_ssh import DemoSsh, receiver_archive
+from common.angle_demo import encode_angles, payload_from_frame
 
 
 class DemoSshTests(unittest.TestCase):
@@ -24,7 +25,7 @@ class DemoSshTests(unittest.TestCase):
 
     def test_optical_control_commands_cannot_carry_a_pose(self):
         self.rx._receive(b'{"kind":"ready"}')
-        for command in ('arm', 'home', 'cancel', 'measure', 'finish_angle', 'commit'):
+        for command in ('arm', 'home', 'cancel', 'measure', 'finish_angle', 'commit', 'continuous_on', 'continuous_off'):
             self.rx.send(command, 'request-1')
             self.assertEqual(self.rx.commands.get_nowait(), {'cmd': command, 'token': 'request-1'})
         with self.assertRaises(ValueError):
@@ -33,6 +34,22 @@ class DemoSshTests(unittest.TestCase):
             self.rx.send('commit 103 20', 'request-1')
         with self.assertRaises(ValueError):
             self.rx.send('finish_angle 103 20', 'request-1')
+
+    def test_continuous_receipt_requires_matching_optical_payload_and_two_writes(self):
+        with self.assertRaises(OSError):
+            self.rx._receive(json.dumps(dict(kind='ready', continuous_active=True)))
+        self.rx._receive(json.dumps(dict(kind='ready', continuous_active=True, continuous_token='s')))
+        event = dict(kind='continuous_applied', token='s', pan=40, tilt=14, rx_monotonic_ns=9000,
+                     rx_payload_bits=payload_from_frame(encode_angles(40, 14)),
+                     servo_writes=[[1, 2, 0, 40, '', 'continuous_applied'], [2, 3, 1, 14, '', 'continuous_applied']])
+        self.rx._receive(json.dumps(event))
+        for override in (dict(servo_writes=[]), dict(rx_monotonic_ns=True),
+                         dict(rx_payload_bits=payload_from_frame(encode_angles(41, 14)))):
+            with self.assertRaises(OSError):
+                self.rx._receive(json.dumps(dict(event, **override)))
+        with self.assertRaises(OSError):
+            self.rx._receive(json.dumps(dict(kind='continuous_started', token='s', bus=3, address=64,
+                                             config=8606, sample_ms=1, interval_ms=1, bit_ms=12)))
 
     def test_decoded_can_report_corrupted_uint16_but_applied_must_be_in_range(self):
         self.rx._receive(b'{"kind":"ready"}')
@@ -156,7 +173,7 @@ class DemoSshTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             app = Path(directory) / 'demo.pyz'
             app.write_bytes(receiver_archive())
-            script = 'import sys; sys.path.insert(0,sys.argv[1]); from Rx.angle_demo import main; assert callable(main)'
+            script = 'import sys; sys.path.insert(0,sys.argv[1]); from Rx.angle_session import main; assert callable(main)'
             result = subprocess.run([sys.executable, '-I', '-c', script, str(app)], cwd=directory,
                                     capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stderr)

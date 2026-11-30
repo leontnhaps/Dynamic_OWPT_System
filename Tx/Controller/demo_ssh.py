@@ -7,8 +7,8 @@ import shlex
 import zipfile
 from pathlib import Path
 
-from common.angle_demo import (DECODE_SAMPLE_MS, HOME_PAN, HOME_TILT, MAX_PAN, MAX_TILT,
-                               validate_angle_bit_ms, validate_angles, validate_jog)
+from common.angle_demo import (BIT_MS, DECODE_SAMPLE_MS, HOME_PAN, HOME_TILT, MAX_PAN, MAX_TILT,
+                               decode_angles, validate_angle_bit_ms, validate_angles, validate_jog)
 from common.ook_experiment import PAYLOAD_BITS, TRAILING_ZEROS, interval_value
 from Rx.ina219_ook_stream import SAMPLE_CONFIG
 from Tx.Controller.pi_ook_rx import PiSshReceiver
@@ -16,7 +16,7 @@ from Tx.Controller.pi_ook_rx import PiSshReceiver
 
 ROOT = Path(__file__).resolve().parents[2]
 RECEIVER_MODULES = (
-    'Rx/angle_demo.py', 'Rx/arc_bench.py', 'Rx/ina219_ook_stream.py',
+    'Rx/angle_demo.py', 'Rx/angle_session.py', 'Rx/arc_bench.py', 'Rx/ina219_ook_stream.py',
     'common/angle_demo.py', 'common/arc_protocol.py', 'common/laser_pattern.py',
     'common/ook_experiment.py', 'common/ook_frame_decode.py',
 )
@@ -60,7 +60,7 @@ def receiver_archive():
             archive.writestr(f'{package}/__init__.py', '')
         for module in RECEIVER_MODULES:
             archive.write(ROOT / module, module)
-        archive.writestr('__main__.py', 'from Rx.angle_demo import main\nraise SystemExit(main())\n')
+        archive.writestr('__main__.py', 'from Rx.angle_session import main\nraise SystemExit(main())\n')
     return buffer.getvalue()
 
 
@@ -70,8 +70,7 @@ class DemoSsh(PiSshReceiver):
 
     def _remote_command(self):
         archive = base64.b64encode(receiver_archive()).decode('ascii')
-        # Anonymous storage on Raspberry Pi OS vanishes even if SSH is lost. stdin
-        # stays available as the control channel while the application is running.
+        # The detached receiver inherits the anonymous archive on Raspberry Pi OS.
         script = (
             'import base64, runpy, tempfile\n'
             'with tempfile.TemporaryFile() as app:\n'
@@ -86,7 +85,8 @@ class DemoSsh(PiSshReceiver):
             raise ValueError('잘못된 Rx 시연 명령 또는 요청 ID입니다.')
         if command.startswith('raw '):
             self._enqueue(dict(cmd='start', token=token, interval_ms=interval_value(command[4:])))
-        elif command in ('arm', 'finish_angle', 'commit', 'home', 'cancel', 'measure', 'stop'):
+        elif command in ('arm', 'finish_angle', 'commit', 'home', 'cancel', 'measure', 'stop',
+                         'continuous_on', 'continuous_off'):
             self._enqueue(dict(cmd=command, token=token))
         else:
             raise ValueError('잘못된 Rx 시연 명령입니다.')
@@ -116,6 +116,12 @@ class DemoSsh(PiSshReceiver):
         if kind == 'ready':
             if self.connected:
                 raise OSError('Rx 시연 수신기가 예기치 않게 다시 시작했습니다.')
+            active = event.get('continuous_active', False)
+            token = event.get('continuous_token')
+            if (type(active) is not bool or
+                    (active and (not isinstance(token, str) or not 1 <= len(token) <= 128)) or
+                    (not active and token is not None)):
+                raise OSError('Rx 상시 수신 상태가 잘못되었습니다.')
             self.connected = True
         elif kind == 'error':
             if not isinstance(event.get('message'), str):
@@ -124,16 +130,18 @@ class DemoSsh(PiSshReceiver):
                 raise OSError(event['message'])
         elif not self.connected or kind not in ('armed', 'decoded', 'applied', 'home', 'jogged', 'xyz_applied', 'cancelled', 'timeout',
                                                 'angle_samples', 'angle_samples_end', 'voltage', 'measured',
-                                                'started', 'sample', 'stopped'):
+                                                'started', 'sample', 'stopped', 'continuous_started',
+                                                'continuous_stopped', 'continuous_applied'):
             raise OSError('예상하지 못한 Rx 시연 응답입니다.')
         elif not isinstance(event.get('token'), str) or not event['token']:
             raise OSError('Rx 시연 응답에 요청 ID가 없습니다.')
-        elif kind == 'armed' and ('bit_ms' in event or 'sample_ms' in event):
+        elif kind == 'continuous_started' or (kind == 'armed' and ('bit_ms' in event or 'sample_ms' in event)):
             try:
                 validate_angle_bit_ms(event.get('bit_ms'))
             except ValueError as exc:
                 raise OSError('Rx 각도 OOK 비트 시간 확인 실패') from exc
-            if (type(event.get('sample_ms')) is not int or type(event.get('interval_ms')) is not int
+            if ((kind == 'continuous_started' and event['bit_ms'] != BIT_MS)
+                    or type(event.get('sample_ms')) is not int or type(event.get('interval_ms')) is not int
                     or (event['sample_ms'], event['interval_ms']) != (DECODE_SAMPLE_MS, DECODE_SAMPLE_MS)
                     or (event.get('bus'), event.get('address'), event.get('config')) != (3, 0x40, SAMPLE_CONFIG)):
                 raise OSError('Rx 각도 OOK INA219 설정 확인 실패')
@@ -161,9 +169,9 @@ class DemoSsh(PiSshReceiver):
                     ('count', 'window_start_ns', 'window_end_ns', 'max_gap_ns'))
                     or not event['count'] or event['window_end_ns'] <= event['window_start_ns']):
                 raise OSError('Rx 전압 측정 결과 형식이 잘못되었습니다.')
-        elif kind in ('decoded', 'applied', 'home', 'jogged', 'xyz_applied'):
+        elif kind in ('decoded', 'applied', 'home', 'jogged', 'xyz_applied', 'continuous_applied'):
             pan, tilt = event.get('pan'), event.get('tilt')
-            if kind in ('decoded', 'applied'):
+            if kind in ('decoded', 'applied', 'continuous_applied'):
                 payload = event.get('rx_payload_bits')
                 if not isinstance(payload, str) or len(payload) != PAYLOAD_BITS or set(payload) - {'0', '1'}:
                     raise OSError(f'Rx 광복호 payload가 올바른 {PAYLOAD_BITS}비트 문자열이어야 합니다.')
@@ -173,13 +181,17 @@ class DemoSsh(PiSshReceiver):
                 raise OSError('Rx 시연 응답의 적용 각도가 잘못되었습니다.')
             if kind == 'home' and (pan, tilt) != (HOME_PAN, HOME_TILT):
                 raise OSError('Rx 원위치 응답의 각도가 일치하지 않습니다.')
-            if kind == 'xyz_applied':
+            if kind in ('xyz_applied', 'continuous_applied'):
                 try:
-                    written = verified_servo_writes(event, 'xyz_applied')
+                    written = verified_servo_writes(event, kind)
                 except ValueError as exc:
                     raise OSError(str(exc)) from exc
                 if written != (pan, tilt):
-                    raise OSError('Rx 실측 XYZ 응답 각도와 서보 쓰기 기록이 다릅니다.')
+                    raise OSError('Rx 응답 각도와 서보 쓰기 기록이 다릅니다.')
+                if kind == 'continuous_applied' and (
+                        decode_angles(payload) != written or type(event.get('rx_monotonic_ns')) is not int
+                        or event['rx_monotonic_ns'] < 0):
+                    raise OSError('Rx 광복호 각도 또는 프레임 수신 시각이 잘못되었습니다.')
         if kind in ('decoded', 'error') and 'frame_check' in event:
             check = event['frame_check']
             if (not isinstance(check, dict) or type(check.get('header_verified')) is not bool

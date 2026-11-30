@@ -67,6 +67,70 @@ class DemoTabTests(unittest.TestCase):
         p.applied, p.status, p.rx_status, p.off_status, p.verification = (Mock() for _ in range(5))
         p.selected = p.prepared = True
 
+    def test_continuous_tx_uses_only_laser_and_unsolicited_rx_angle_is_independent(self):
+        p = self.panel
+        p.listener_status = Mock()
+        p.set_listening(True)
+        mode = p.token
+        p.rx.send.assert_called_once_with('continuous_on', mode)
+        p.on_rx(dict(kind='continuous_started', token=mode))
+        self.assertEqual(p.continuous_token, mode)
+        p.rx.reset_mock()
+        p.rate_box.current.return_value = ANGLE_BIT_PERIODS.index(2)
+        p.transmit()
+        token, bits = p.token, encode_angles(108, 19)
+        p.event(dict(event='laser', request_id=token, laser_gpio_level=0))
+        p.app.send.assert_called_with(dict(cmd='laser_pattern', request_id=token, bits=bits, bit_ms=8, repeats=1))
+        p.event(completed_pattern(token, bits))
+        self.assertIsNone(p.phase)
+        self.assertIsNone(p.last_servo_pose)
+        self.assertIsNone(p.wave)
+        event = dict(kind='continuous_applied', token=mode, rx_monotonic_ns=12345, pan=106, tilt=21,
+                     rx_payload_bits=payload_from_frame(encode_angles(106, 21)), servo_writes=[
+                         ['1.0','1.1',0,106,'','continuous_applied'], ['1.1','1.2',1,21,'','continuous_applied']])
+        p.on_rx(dict(event, token='another-mode'))
+        self.assertIsNone(p.last_servo_pose)
+        p.on_rx(event)
+        self.assertEqual(p.last_servo_pose, (106, 21))
+        p.rx.arm_angle.assert_not_called()
+        p.rx.send.assert_not_called()
+        p.home()
+        p.rx.send.assert_not_called()
+        p.set_listening(False)
+        p.rx.send.assert_called_once_with('continuous_off', mode)
+        p.on_rx(dict(kind='continuous_stopped', token=mode))
+        self.assertIsNone(p.continuous_token)
+
+    def test_optical_only_needs_no_ssh_and_keeps_tx_off_on_cancel(self):
+        p = self.panel
+        p.rx = None
+        p.transmit(tx_only=True)
+        token = p.token
+        p.event(dict(event='laser', request_id=token, laser_gpio_level=0))
+        self.assertEqual(p.phase, 'continuous_tx')
+        p.stop('사용자 중지')
+        p.app.send.assert_called_with(dict(cmd='laser', value=0, request_id=token+'-stop'))
+        p.event(completed_pattern(token, encode_angles(108, 19)))
+        self.assertIsNone(p.phase)
+        self.assertIsNotNone(p.off_token)
+
+    def test_reconnect_during_tx_attaches_observer_without_changing_tx(self):
+        p = self.panel
+        p.listener_status = Mock()
+        p.on_rx(dict(kind='ready', continuous_active=True, continuous_token='listener'))
+        p.transmit()
+        token = p.token
+        p.rx.terminal_error = '끊김'
+        p.tick()
+        self.assertEqual(p.phase, 'continuous_tx_off')
+        self.assertIsNone(p.rx)
+        p.event(dict(event='laser', request_id=token, laser_gpio_level=0))
+        p.event(completed_pattern(token, encode_angles(108, 19)))
+        self.assertIsNone(p.phase)
+        self.assertEqual(p.continuous_token, 'listener')
+        p.on_rx(dict(kind='ready', continuous_active=False))
+        self.assertIsNone(p.continuous_token)
+
     def start(self, period=BIT_MS):
         p = self.panel
         p.rate_box.current.return_value = ANGLE_BIT_PERIODS.index(period)
