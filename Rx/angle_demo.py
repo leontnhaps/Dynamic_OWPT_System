@@ -12,7 +12,7 @@ import time
 from collections import deque
 from contextlib import ExitStack, contextmanager
 
-from common.angle_demo import (BIT_MS, DECODE_SAMPLE_MS, FRAME_LEN, HOME_PAN, HOME_TILT, EXPECTED_SAMPLES,
+from common.angle_demo import (ANGLE_PAYLOAD_BITS, BIT_MS, DECODE_SAMPLE_MS, FRAME_LEN, HOME_PAN, HOME_TILT, EXPECTED_SAMPLES,
                                MIN_VOLTAGE_SAMPLES, MAX_VOLTAGE_GAP_NS, VOLTAGE_SAMPLE_MS,
                                VOLTAGE_SETTLE_NS, VOLTAGE_WINDOW_NS, decode_angles, validate_angles,
                                validate_angle_bit_ms, validate_jog)
@@ -83,7 +83,7 @@ class ContinuousDecodeWorker:
                             decoder = None
                             continue
                         if decoder is None:
-                            decoder = BarkerStreamDecoder(BIT_MS)
+                            decoder = BarkerStreamDecoder(BIT_MS, payload_bits=ANGLE_PAYLOAD_BITS)
                         payload = decoder.feed(timestamp / 1e9, code * .004)
                         if payload is not None:
                             self.results.put((timestamp, payload))
@@ -194,7 +194,7 @@ class Receiver:
                         self.angle_rows = []
                     else:
                         # Older controllers wait for an unsolicited decode and never send finish_angle.
-                        self.decoder = PayloadDecoder(bit_ms)
+                        self.decoder = PayloadDecoder(bit_ms, payload_bits=ANGLE_PAYLOAD_BITS)
                     self.expires = now + max(LISTEN_NS, (FRAME_LEN * bit_ms + 2000) * NS_PER_MS)
                 elif op == 'measure':
                     self.window_start_ns = now + VOLTAGE_SETTLE_NS
@@ -331,7 +331,8 @@ class Receiver:
     def finish_angle(self):
         token, rows, bit_ms = self.token, self.angle_rows, self.angle_bit_ms
         self.disarm()
-        result = decode_captured_frame([(ns, code) for _, ns, code in rows], bit_ms)
+        result = decode_captured_frame([(ns, code) for _, ns, code in rows], bit_ms,
+                                       payload_bits=ANGLE_PAYLOAD_BITS)
         if result['verified']:
             self.report_decoded(token, result['payload_bits'], frame_check=result)
         else:
@@ -396,7 +397,7 @@ def serve(receiver, input_fd, output, *, keep_continuous=False, listener=None, a
     pending = bytearray()
     read = input_fd.recv if isinstance(input_fd, socket.socket) else lambda n: os.read(input_fd, n)
     inputs = [input_fd] if listener is None else [input_fd, listener]
-    output.emit(kind='ready')
+    output.emit(kind='ready', angle_payload_bits=ANGLE_PAYLOAD_BITS)
     try:
         while True:
             output.flush()

@@ -62,7 +62,8 @@ class ObserverTests(unittest.TestCase):
             writes = bus.write.call_count
             with socket.create_connection(address, timeout=3) as second, second.makefile('rb') as replies:
                 self.assertEqual(json.loads(replies.readline()),
-                                 dict(kind='ready', continuous_active=True, continuous_token=events.last['token']))
+                                 dict(kind='ready', angle_payload_bits=14, continuous_active=True,
+                                      continuous_token=events.last['token']))
                 replay = json.loads(replies.readline())
                 self.assertTrue(replay['replay'])
                 self.assertEqual((replay['kind'], replay['pan'], replay['tilt'], replay['rx_payload_bits']),

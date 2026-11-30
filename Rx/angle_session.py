@@ -14,6 +14,7 @@ import uuid
 from Rx.angle_demo import Receiver, ServoWrites, serve
 from Rx.arc_bench import PanTilt, i2c_bus
 from Rx.ina219_ook_stream import JsonPipe
+from common.angle_demo import ANGLE_PAYLOAD_BITS
 
 
 class ReceiverEvents:
@@ -41,7 +42,7 @@ class ObserverOutput(JsonPipe):
     def emit(self, **event):
         if event['kind'] == 'ready':
             active = self.receiver.continuous_active
-            super().emit(kind='ready', continuous_active=active,
+            super().emit(**event, continuous_active=active,
                          continuous_token=self.receiver.token if active else None)
             if active and self.events.last is not None and self.events.last['token'] == self.receiver.token:
                 super().emit(**self.events.last, replay=True)
@@ -162,6 +163,8 @@ def set_local_mode(peer, enabled):
         hello = json.loads(replies.readline(4096))
         if hello.get('kind') != 'ready':
             raise OSError(hello.get('message', 'Rx 준비 응답을 확인할 수 없습니다.'))
+        if enabled and hello.get('angle_payload_bits') != ANGLE_PAYLOAD_BITS:
+            raise OSError('기존 각도 수신기가 실행 중입니다. --stop 후 --listen으로 다시 시작하세요.')
         if hello['continuous_active'] == enabled:
             return
         token = uuid.uuid4().hex if enabled else hello['continuous_token']

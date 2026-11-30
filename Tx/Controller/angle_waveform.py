@@ -14,7 +14,7 @@ from common.angle_demo import DECODE_SAMPLE_MS, payload_from_frame, validate_ang
 from Tx.Controller.pi_ook_rx import PiCapture
 
 
-ANGLE_DECODER_VERSION = 'ook-angle-postcapture-v1'
+ANGLE_DECODER_VERSION = 'ook-angle-postcapture-v2'
 
 
 class AngleWaveform(PiCapture):

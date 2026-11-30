@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
+from common.angle_demo import encode_angles
 from common.ook_experiment import HEADER, PI_DECODER, PI_RECEIVER, RULES, make_plan
 from Tx.Controller.angle_waveform_compare import _angle_header, _reference, compare_angle_waveform
 from tests.test_ook_pi_analysis import put_json, signal
@@ -42,6 +43,27 @@ def basic_trial(root, name, bit_ms, sample_ms, simulated=False):
 
 
 class AngleWaveformTests(unittest.TestCase):
+    def test_recorded_angle_format_sets_frame_length_independently_of_speed_reference(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            basic_trial(root, 'experiment_reference', 8, 1)
+            compact = encode_angles(103, 24)
+            archived = HEADER + f'{103:016b}{24:016b}' + '0000'
+            for width, frame in ((14, compact), (32, archived)):
+                with self.subTest(width=width):
+                    attempt = root / f'angle_{width}'
+                    attempt.mkdir()
+                    put_json(attempt / 'config.json', {'settings': {'bits': frame}})
+                    t, v = signal(frame, 8)
+                    keep = t < (6 + len(frame) + 1) * 8
+                    save_wave(attempt, t[keep], v[keep])
+                    image, _ = compare_angle_waveform(root, attempt, 8)
+                    self.assertTrue(image.is_file())
+                    meta = json.loads((attempt / 'comparison.json').read_text(encoding='utf-8'))
+                    self.assertEqual(meta['angle_payload_bits'], width)
+                    self.assertAlmostEqual(meta['angle_header_origin_ms'], 48, delta=2)
+                    self.assertEqual(meta['reference']['verified_payload_bits'], 32)
+
     def test_verified_reference_prefers_matching_sample_rate_then_recency(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)
@@ -68,6 +90,7 @@ class AngleWaveformTests(unittest.TestCase):
             self.assertTrue(image.read_bytes().startswith(b'\x89PNG'))
             self.assertIn('헤더 미확인', message)
             self.assertIsNone(metadata['angle_header_origin_ms'])
+            self.assertEqual(metadata['angle_payload_bits'], 32)
             self.assertTrue(metadata['waveform_complete'])
             self.assertFalse(metadata['angle_verified'])
             self.assertEqual(metadata['end_reason'], 'decode timeout')

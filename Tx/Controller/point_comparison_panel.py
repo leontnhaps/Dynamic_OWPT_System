@@ -3,7 +3,7 @@ import time
 import tkinter as tk
 from tkinter import ttk
 
-from common.angle_demo import FRAME_LEN, HOME_PAN, HOME_TILT, encode_angles, payload_from_frame
+from common.angle_demo import FRAME_LEN, HOME_PAN, HOME_TILT, PAN_BITS, encode_angles, payload_from_frame
 from common.ook_experiment import SYNC_WORD, THRESHOLD_BITS, TRAILING_ZEROS
 from Tx.Controller.angle_demo_panel import AngleDemoPanel
 from Tx.Controller.bench_pose import BenchPoseInputs, frame_pose
@@ -98,8 +98,8 @@ class PointComparisonPanel(AngleDemoPanel):
         payload = payload_from_frame(bits)
         bit_ms = self.selected_period()
         self.frame_label.set(f'{FRAME_LEN} bit · {1000/bit_ms:g} bit/s ({bit_ms} ms/bit) · '
-                             f'레벨 {THRESHOLD_BITS} | 동기 {SYNC_WORD} | Pan {payload[:16]} | '
-                             f'Tilt {payload[16:]} | 끝 {TRAILING_ZEROS}')
+                             f'레벨 {THRESHOLD_BITS} | 동기 {SYNC_WORD} | Pan {payload[:PAN_BITS]} | '
+                             f'Tilt {payload[PAN_BITS:]} | 끝 {TRAILING_ZEROS}')
 
     @property
     def owns_output(self):

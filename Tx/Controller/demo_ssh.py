@@ -7,9 +7,10 @@ import shlex
 import zipfile
 from pathlib import Path
 
-from common.angle_demo import (BIT_MS, DECODE_SAMPLE_MS, HOME_PAN, HOME_TILT, MAX_PAN, MAX_TILT,
-                               decode_angles, validate_angle_bit_ms, validate_angles, validate_jog)
-from common.ook_experiment import PAYLOAD_BITS, TRAILING_ZEROS, interval_value
+from common.angle_demo import (ANGLE_PAYLOAD_BITS, BIT_MS, DECODE_SAMPLE_MS, HOME_PAN, HOME_TILT,
+                               MAX_PAN, MAX_TILT, PAN_BITS, TILT_BITS, decode_angles,
+                               validate_angle_bit_ms, validate_angles, validate_jog)
+from common.ook_experiment import TRAILING_ZEROS, interval_value
 from Rx.ina219_ook_stream import SAMPLE_CONFIG
 from Tx.Controller.pi_ook_rx import PiSshReceiver
 
@@ -116,6 +117,10 @@ class DemoSsh(PiSshReceiver):
         if kind == 'ready':
             if self.connected:
                 raise OSError('Rx 시연 수신기가 예기치 않게 다시 시작했습니다.')
+            payload_size = event.get('angle_payload_bits')
+            if type(payload_size) is not int or payload_size != ANGLE_PAYLOAD_BITS:
+                raise OSError(f'Rx에 {ANGLE_PAYLOAD_BITS}비트 각도 수신기가 필요합니다. '
+                              'Rx에서 기존 상시 수신을 끈 다음 SSH를 다시 연결하세요.')
             active = event.get('continuous_active', False)
             token = event.get('continuous_token')
             if (type(active) is not bool or
@@ -173,9 +178,11 @@ class DemoSsh(PiSshReceiver):
             pan, tilt = event.get('pan'), event.get('tilt')
             if kind in ('decoded', 'applied', 'continuous_applied'):
                 payload = event.get('rx_payload_bits')
-                if not isinstance(payload, str) or len(payload) != PAYLOAD_BITS or set(payload) - {'0', '1'}:
-                    raise OSError(f'Rx 광복호 payload가 올바른 {PAYLOAD_BITS}비트 문자열이어야 합니다.')
-            max_pan, max_tilt = (65535, 65535) if kind == 'decoded' else (MAX_PAN, MAX_TILT)
+                if not isinstance(payload, str) or len(payload) != ANGLE_PAYLOAD_BITS or set(payload) - {'0', '1'}:
+                    raise OSError(f'Rx 광복호 payload가 올바른 {ANGLE_PAYLOAD_BITS}비트 문자열이어야 합니다.')
+            max_pan, max_tilt = MAX_PAN, MAX_TILT
+            if kind == 'decoded':
+                max_pan, max_tilt = (1 << PAN_BITS) - 1, (1 << TILT_BITS) - 1
             if (type(pan) is not int or not 0 <= pan <= max_pan
                     or type(tilt) is not int or not 0 <= tilt <= max_tilt):
                 raise OSError('Rx 시연 응답의 적용 각도가 잘못되었습니다.')
@@ -198,7 +205,7 @@ class DemoSsh(PiSshReceiver):
                     or check.get('verified') is not (kind == 'decoded')):
                 raise OSError('Rx 프레임 확인 상태가 잘못되었습니다.')
             payload, tail = check.get('payload_bits'), check.get('tail_bits')
-            if payload is not None and (not isinstance(payload, str) or len(payload) != PAYLOAD_BITS
+            if payload is not None and (not isinstance(payload, str) or len(payload) != ANGLE_PAYLOAD_BITS
                                         or set(payload) - {'0', '1'}):
                 raise OSError('Rx가 관측한 payload 형식이 잘못되었습니다.')
             if tail is not None and (not isinstance(tail, str) or len(tail) != len(TRAILING_ZEROS)

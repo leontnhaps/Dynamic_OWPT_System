@@ -5,8 +5,8 @@ from pathlib import Path
 
 import numpy as np
 
-from common.angle_demo import FRAME_LEN
-from common.ook_experiment import HEADER, PI_DECODER, PI_RECEIVER, RULES, THRESHOLD_BITS
+from common.angle_demo import ANGLE_PAYLOAD_BITS
+from common.ook_experiment import HEADER, PAYLOAD_BITS, PI_DECODER, PI_RECEIVER, RULES, THRESHOLD_BITS, TRAILING_ZEROS
 from common.ook_frame_decode import MIN_CONTRAST_V
 from Tx.Controller.ook_pi_analysis import analyze_trial, decode, read_pi_csv
 
@@ -53,12 +53,12 @@ def _reference(stage, bit_ms, sample_ms):
     return None
 
 
-def _angle_header(times, volts, bit_ms):
+def _angle_header(times, volts, bit_ms, payload_bits=ANGLE_PAYLOAD_BITS):
     # Reuse the speed-test header fit. Accept an origin for plotting only if the
     # recorded samples actually reproduce every known header bit with contrast.
     if len(volts) < len(HEADER) or np.ptp(volts) < MIN_CONTRAST_V:
         return None
-    fit = decode(times, volts, bit_ms)
+    fit = decode(times, volts, bit_ms, payload_bits=payload_bits)
     if not fit or fit['header_high_v'] - fit['header_low_v'] < MIN_CONTRAST_V:
         return None
     edges = np.searchsorted(times, fit['origin_ms'] + np.arange(len(HEADER) + 1) * bit_ms)
@@ -74,10 +74,23 @@ def compare_angle_waveform(stage_dir, attempt_dir, bit_ms, sample_ms=1):
     from matplotlib.figure import Figure
 
     stage, attempt = Path(stage_dir), Path(attempt_dir)
+    # Legacy recordings used the 32-bit speed-test envelope; original exports
+    # containing only the voltage CSV also used that layout.
+    config_file = attempt / 'config.json'
+    angle_bits = PAYLOAD_BITS
+    if config_file.is_file():
+        wire = json.loads(config_file.read_text(encoding='utf-8-sig'))['settings']['bits']
+        if (not isinstance(wire, str) or not wire.startswith(HEADER) or not wire.endswith(TRAILING_ZEROS)
+                or set(wire) - {'0', '1'}):
+            raise ValueError('저장된 각도 프레임 구성이 잘못되었습니다.')
+        angle_bits = len(wire) - len(HEADER) - len(TRAILING_ZEROS)
+        if angle_bits not in (ANGLE_PAYLOAD_BITS, PAYLOAD_BITS):
+            raise ValueError(f'저장된 각도 payload 길이를 확인할 수 없습니다 ({angle_bits}비트).')
     t, v, timing = read_pi_csv(attempt / 'rx.csv')
-    origin = _angle_header(t, v, bit_ms)
+    origin = _angle_header(t, v, bit_ms, angle_bits)
     ref = _reference(stage, bit_ms, sample_ms)
-    info = dict(schema_version=1, bit_ms=bit_ms, angle_sample_ms=sample_ms, angle_samples=len(t),
+    info = dict(schema_version=2, bit_ms=bit_ms, angle_sample_ms=sample_ms, angle_samples=len(t),
+                angle_payload_bits=angle_bits,
                 angle_csv='rx.csv', angle_header_origin_ms=origin, angle_timing=timing,
                 angle_intervals_over_bit=int(np.count_nonzero(np.diff(t) > bit_ms)),
                 reference=None, time_axis='Each trace uses its own Rx monotonic sample times.')
@@ -110,10 +123,11 @@ def compare_angle_waveform(stage_dir, attempt_dir, bit_ms, sample_ms=1):
         if len(gaps):
             ax.vlines(gaps, 0, .06, transform=ax.get_xaxis_transform(), color='#ab3342', linewidth=.9)
 
-    def frame_view(ax, times, volts, zero, color, label):
+    def frame_view(ax, times, volts, zero, color, label, payload_bits):
         trace(ax, times - zero, volts, color, label)
         ax.axvspan(0, len(HEADER) * bit_ms, color='#c8dce2', alpha=.28)
-        ax.set_xlim(-2 * bit_ms, (FRAME_LEN + 2) * bit_ms)
+        frame_bits = len(HEADER) + payload_bits + len(TRAILING_ZEROS)
+        ax.set_xlim(-2 * bit_ms, (frame_bits + 2) * bit_ms)
         ax.set_xlabel('Time from fitted header start (ms)')
 
     current = axes[0]
@@ -124,15 +138,16 @@ def compare_angle_waveform(stage_dir, attempt_dir, bit_ms, sample_ms=1):
         if not len(t):
             current.text(.5, .5, 'No angle samples recorded', transform=current.transAxes, ha='center')
     else:
-        frame_view(current, t, v, origin, angle_color, 'angle')
-        current.set_title('Angle command  |  frame at fitted header', loc='left')
+        frame_view(current, t, v, origin, angle_color, 'angle', angle_bits)
+        current.set_title(f'Angle command  |  {angle_bits}-bit payload at fitted header', loc='left')
     gap = timing['max_record_dt_ms']
     gap_text = f'{gap:.2f} ms' if gap is not None else 'n/a'
     current.text(1, 1.02, f'{len(t)} reads | max interval {gap_text}', transform=current.transAxes,
                  ha='right', fontsize=9)
     if ref:
-        frame_view(axes[1], rt, rv, ref_origin, reference_color, 'basic test')
-        axes[1].set_title(f'Basic test  |  32/32 bits correct  |  {row["sample_ms"]:g} ms sampling', loc='left')
+        frame_view(axes[1], rt, rv, ref_origin, reference_color, 'basic test', PAYLOAD_BITS)
+        axes[1].set_title(f'Basic test  |  {row["decided_bits"]}/{PAYLOAD_BITS} bits correct  |  '
+                          f'{row["sample_ms"]:g} ms sampling', loc='left')
         axes[1].text(1, 1.02, folder.name, transform=axes[1].transAxes, ha='right', fontsize=9)
     if overlay:
         shared = axes[2]
@@ -152,7 +167,7 @@ def compare_angle_waveform(stage_dir, attempt_dir, bit_ms, sample_ms=1):
         note = 'Angle header unconfirmed. The two time axes have different origins.'
         message = '이번 헤더 미확인 · 전체 파형과 같은 속도 성공 파형을 각각 표시'
     else:
-        note = 'Shading marks the common header. The two 32-bit payloads can differ.'
+        note = f'Shading marks the common header. Angle payload: {angle_bits} bits. Test payload: {PAYLOAD_BITS} bits.'
         message = '같은 속도 기본 시험 성공 파형과 공통 헤더 비교'
     fig.supxlabel(note + '\nRed ticks mark sample intervals longer than one bit.', fontsize=10)
     target = attempt / 'comparison.png'

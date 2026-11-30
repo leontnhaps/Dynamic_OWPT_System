@@ -52,7 +52,7 @@ class WaveformFiles(unittest.TestCase):
 
     def test_missing_trailer_sample_is_saved_alongside_observed_payload(self):
         w = self.wave
-        check = dict(verified=False, header_verified=True, payload_bits=f'{103:016b}{24:016b}',
+        check = dict(verified=False, header_verified=True, payload_bits=f'{103:08b}{24:06b}',
                      tail_bits='000?', origin_ms=60.0, reason='끝 신호 4번째 비트에 전압 표본이 없습니다.')
         w.tx_event(dict(event='angle_verification', token='trial', frame_check=check))
         w.finish(False, check['reason'])

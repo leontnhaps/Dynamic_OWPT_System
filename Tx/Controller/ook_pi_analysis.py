@@ -20,9 +20,9 @@ from Tx.Controller.ook_analysis import read_json, score_payload, write_csv, writ
 HISTORICAL_RESULT = 'https://github.com/leontnhaps/Dynamic_OWPT_System/issues/39#issuecomment-6651888535'
 
 
-def find_header(t, y, bit_ms):
+def find_header(t, y, bit_ms, *, payload_bits=PAYLOAD_BITS):
     """Fit two levels using only the known header. Times are relative milliseconds."""
-    limit = t[-1] - (len(HEADER) + PAYLOAD_BITS) * bit_ms
+    limit = t[-1] - (len(HEADER) + payload_bits) * bit_ms
     if limit < 0:
         return None
     # SSE/SST can change only when a sample crosses the header's ends or a 0/1 transition.
@@ -61,15 +61,15 @@ def find_header(t, y, bit_ms):
     return float(origin), float(best_score)
 
 
-def decode(t, volts, bit_ms):
+def decode(t, volts, bit_ms, *, payload_bits=PAYLOAD_BITS):
     """Return header fit and per-payload bit decisions, without seeing the payload truth."""
     if len(t) < 2:
         return None
-    fit = find_header(t, volts, bit_ms)
+    fit = find_header(t, volts, bit_ms, payload_bits=payload_bits)
     if fit is None:
         return None
     origin, score = fit
-    indices = np.searchsorted(t, origin + np.arange(len(HEADER) + PAYLOAD_BITS + 1) * bit_ms)
+    indices = np.searchsorted(t, origin + np.arange(len(HEADER) + payload_bits + 1) * bit_ms)
     counts = np.diff(indices)
     sums = np.diff(np.r_[0., np.cumsum(volts)][indices])
     is_on = np.array([b == '1' for b in HEADER])

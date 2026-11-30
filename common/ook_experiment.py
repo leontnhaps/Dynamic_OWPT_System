@@ -45,10 +45,10 @@ PI_LIMIT_SAMPLE_MS = 2
 DEFAULT_SEED = 20261028
 
 
-def make_frame(payload):
-    """Use the speed-test wire envelope for any 32-bit optical payload."""
-    if not isinstance(payload, str) or len(payload) != PAYLOAD_BITS or set(payload) - {'0', '1'}:
-        raise ValueError(f'OOK payload must contain exactly {PAYLOAD_BITS} bits.')
+def make_frame(payload, *, payload_bits=PAYLOAD_BITS):
+    """Wrap a payload with the shared optical header and trailer."""
+    if not isinstance(payload, str) or len(payload) != payload_bits or set(payload) - {'0', '1'}:
+        raise ValueError(f'OOK payload must contain exactly {payload_bits} bits.')
     return HEADER + payload + TRAILING_ZEROS
 
 

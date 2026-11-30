@@ -1,4 +1,4 @@
-"""INA219 header-only phase fit and whole-bit decisions for a fixed OOK frame."""
+"""INA219 header-only phase fit and whole-bit decisions for a known payload width."""
 
 import math
 from bisect import bisect_left, bisect_right
@@ -9,8 +9,13 @@ from common.ook_experiment import HEADER, PAYLOAD_BITS, SYNC_WORD, THRESHOLD_BIT
 
 
 HEADER_EDGES = (0, *(i for i in range(1, len(HEADER)) if HEADER[i] != HEADER[i-1]), len(HEADER))
-FRAME_BITS = len(HEADER) + PAYLOAD_BITS + len(TRAILING_ZEROS)
 MIN_CONTRAST_V = .024  # Six INA219 voltage counts.
+
+
+def _frame_length(payload_bits):
+    if type(payload_bits) is not int or payload_bits < 1:
+        raise ValueError('Expected a positive payload width in bits.')
+    return len(HEADER) + payload_bits + len(TRAILING_ZEROS)
 
 
 def header_residual(n0, n1, y0, y1, squares, total_y):
@@ -70,10 +75,11 @@ def fit_header(times, values, bit, lo, hi):
     return (cuts[first] + cuts[end]) / 2
 
 
-def decode_captured_frame(rows, bit_ms):
+def decode_captured_frame(rows, bit_ms, payload_bits=PAYLOAD_BITS):
     """Read the observed angle frame after acquisition. No requested angle is an input."""
     if not math.isfinite(bit_ms) or bit_ms <= 0:
         raise ValueError('Invalid bit period.')
+    frame_bits = _frame_length(payload_bits)
     result = dict(verified=False, header_verified=False, payload_bits=None,
                   tail_bits=None, origin_ms=None, reason='시작 신호 판독에 필요한 전압 표본이 부족합니다.')
     times, values = [], []
@@ -94,7 +100,7 @@ def decode_captured_frame(rows, bit_ms):
         return result
 
     # Match the reference test's search interval and fit only the known header.
-    limit = times[-1] - (len(HEADER) + PAYLOAD_BITS) * bit_ms
+    limit = times[-1] - (len(HEADER) + payload_bits) * bit_ms
     if limit < 0:
         return result
     result['reason'] = 'Rx 전압에서 시작 신호를 확인하지 못했습니다.'
@@ -103,7 +109,7 @@ def decode_captured_frame(rows, bit_ms):
     origin = fit_header(times, values, bit_ms, 0, limit) if limit else 0
     if origin is None:
         return result
-    edges = [bisect_left(times, origin + i * bit_ms) for i in range(FRAME_BITS+1)]
+    edges = [bisect_left(times, origin + i * bit_ms) for i in range(frame_bits+1)]
     counts = [b-a for a, b in zip(edges, edges[1:])]
     if not all(counts[:len(HEADER)]):
         return result
@@ -120,8 +126,8 @@ def decode_captured_frame(rows, bit_ms):
     bits = ''.join(cell['decision'] for cell in decisions)
     if not bits.startswith(HEADER):
         return result
-    data = bits[len(HEADER):len(HEADER)+PAYLOAD_BITS]
-    tail = bits[len(HEADER)+PAYLOAD_BITS:]
+    data = bits[len(HEADER):len(HEADER)+payload_bits]
+    tail = bits[len(HEADER)+payload_bits:]
     result.update(header_verified=True, origin_ms=origin, tail_bits=tail)
     if '?' in data:
         result['reason'] = f'각도 데이터 {data.index("?")+1}번째 비트에 전압 표본이 없습니다.'
@@ -131,7 +137,7 @@ def decode_captured_frame(rows, bit_ms):
         result['reason'] = f'끝 신호 {tail.index("?")+1}번째 비트에 전압 표본이 없습니다.'
     elif tail != TRAILING_ZEROS:
         result['reason'] = f'끝 신호가 {tail}로 읽혔습니다 (기대값 {TRAILING_ZEROS}).'
-    elif times[-1] < origin + FRAME_BITS * bit_ms:
+    elif times[-1] < origin + frame_bits * bit_ms:
         result['reason'] = '끝 신호 구간이 끝나기 전에 전압 기록이 종료됐습니다.'
     else:
         result.update(verified=True, reason='')
@@ -141,10 +147,11 @@ def decode_captured_frame(rows, bit_ms):
 class PayloadDecoder:
     """Stream one observed payload at a time. No expected payload enters this decoder."""
 
-    def __init__(self, bit_ms):
+    def __init__(self, bit_ms, payload_bits=PAYLOAD_BITS):
         self.bit = bit_ms / 1000
         if not math.isfinite(self.bit) or self.bit <= 0:
             raise ValueError('Invalid bit period.')
+        self.frame_bits = _frame_length(payload_bits)
         self.history = deque()
         self.next_check = -math.inf
 
@@ -160,16 +167,16 @@ class PayloadDecoder:
             if gap > bit:
                 history.clear()  # Do not infer bit levels across an unobserved bit.
         history.append((t_seconds, volts))
-        while history[0][0] < t_seconds - (FRAME_BITS+4)*bit:
+        while history[0][0] < t_seconds - (self.frame_bits+4)*bit:
             history.popleft()
-        if t_seconds < self.next_check or t_seconds - history[0][0] < (FRAME_BITS-1)*bit:
+        if t_seconds < self.next_check or t_seconds - history[0][0] < (self.frame_bits-1)*bit:
             return None
         self.next_check = t_seconds + bit
         # Work in a local clock to avoid precision loss at long uptimes.
         base = history[0][0]
         times = [t-base for t, _ in history]
         values = [v for _, v in history]
-        around = times[-1] - FRAME_BITS*bit
+        around = times[-1] - self.frame_bits*bit
         lo, hi = max(0., around-2*bit), around+2*bit
         # Both sample windows lie well inside the long 0 and 1 training runs for
         # every candidate. Skip the expensive fit on idle voltage.
@@ -180,9 +187,9 @@ class PayloadDecoder:
         if dark is None or bright is None or bright-dark < MIN_CONTRAST_V/2:
             return None
         origin = fit_header(times, values, bit, lo, hi)
-        if origin is None or origin + FRAME_BITS*bit > times[-1]:
+        if origin is None or origin + self.frame_bits*bit > times[-1]:
             return None
-        edges = [bisect_left(times, origin+i*bit) for i in range(FRAME_BITS+1)]
+        edges = [bisect_left(times, origin+i*bit) for i in range(self.frame_bits+1)]
         counts = [b-a for a, b in zip(edges, edges[1:])]
         if not all(counts):
             return None
@@ -199,7 +206,7 @@ class PayloadDecoder:
             return None
         # Permit a subsequent complete frame but never report overlapping fits of this one.
         self.next_check = t_seconds + 3*bit
-        return observed[len(HEADER):len(HEADER)+PAYLOAD_BITS]
+        return observed[len(HEADER):-len(TRAILING_ZEROS)]
 
 
 class BarkerStreamDecoder:
@@ -210,12 +217,12 @@ class BarkerStreamDecoder:
     """
 
     PHASES = 4
-    SYMBOLS = FRAME_BITS
 
-    def __init__(self, bit_ms):
+    def __init__(self, bit_ms, payload_bits=PAYLOAD_BITS):
         self.bit = bit_ms / 1000
         if not math.isfinite(self.bit) or self.bit <= 0:
             raise ValueError('Invalid bit period.')
+        self.frame_bits = _frame_length(payload_bits)
         self.last_sample = None
 
     def _restart(self, t):
@@ -223,7 +230,7 @@ class BarkerStreamDecoder:
         self.index = 0
         self.partial = [0, 0., 0.]
         self.quarters = deque(maxlen=self.PHASES)
-        self.grids = [deque(maxlen=self.SYMBOLS) for _ in range(self.PHASES)]
+        self.grids = [deque(maxlen=self.frame_bits) for _ in range(self.PHASES)]
         self.best = None
         self.choose_at = 0
         self.eligible_at = 0
@@ -255,7 +262,7 @@ class BarkerStreamDecoder:
             return None
         grid = self.grids[self.index % self.PHASES]
         grid.append(tuple(map(sum, zip(*self.quarters))))
-        if len(grid) < self.SYMBOLS or self.index < self.eligible_at:
+        if len(grid) < self.frame_bits or self.index < self.eligible_at:
             return None
 
         candidate = self._sync_fit(grid)
@@ -275,8 +282,8 @@ class BarkerStreamDecoder:
         bits = ''.join('1' if total >= n * threshold else '0' for n, total, _ in data)
         if bits.endswith(TRAILING_ZEROS):
             # Do not accept a second candidate whose sync starts inside this frame.
-            self.eligible_at = end + (FRAME_BITS - len(THRESHOLD_BITS)) * self.PHASES
-            return bits[:PAYLOAD_BITS]
+            self.eligible_at = end + (self.frame_bits - len(THRESHOLD_BITS)) * self.PHASES
+            return bits[:-len(TRAILING_ZEROS)]
         return None
 
     @staticmethod

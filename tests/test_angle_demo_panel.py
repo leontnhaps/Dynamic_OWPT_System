@@ -173,7 +173,7 @@ class DemoTabTests(unittest.TestCase):
         self.assertEqual(report['rx_payload_bits'], report['tx_payload_bits'])
         self.assertEqual(report['rx_angles'], report['servo_angles'])
         self.assertEqual(report['frame_check'], decoded['frame_check'])
-        self.assertIn('32/32비트 일치', p.verification.set.call_args.args[0])
+        self.assertIn('14/14비트 일치', p.verification.set.call_args.args[0])
 
     def test_missing_tail_reports_observed_payload_but_cannot_move(self):
         p = self.panel
@@ -188,7 +188,7 @@ class DemoTabTests(unittest.TestCase):
         p.on_rx(decoded)
         p.on_rx(applied)
         self.assertEqual(p.rx.send.call_args_list, [call('finish_angle', token), call('cancel', token)])
-        self.assertIn('32/32비트 일치', p.verification.set.call_args.args[0])
+        self.assertIn('14/14비트 일치', p.verification.set.call_args.args[0])
         self.assertIn('000?', p.verification.set.call_args.args[0])
         self.assertIn('끝 비트', p.status.set.call_args.args[0])
         self.assertIsNone(p.decoded_pose)
@@ -262,7 +262,7 @@ class DemoTabTests(unittest.TestCase):
                 token = self.start()
                 complete, decoded, _ = self.optical_receipts(token)
                 if problem == 'bits':
-                    decoded['rx_payload_bits'] = '1' * 32
+                    decoded['rx_payload_bits'] = '1' * 14
                 elif problem == 'pose':
                     decoded['pan'] = 110
                 elif problem == 'trace':
@@ -303,7 +303,7 @@ class DemoTabTests(unittest.TestCase):
                 elif problem == 'action':
                     rows[0][5] = 'jogged'
                 elif problem == 'different_bits':
-                    applied['rx_payload_bits'] = '1' * 32
+                    applied['rx_payload_bits'] = '1' * 14
                 p.on_rx(applied)
                 self.assertIsNone(p.phase)
                 p.rx.send.assert_called_with('cancel', token)

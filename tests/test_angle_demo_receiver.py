@@ -3,9 +3,9 @@ import unittest
 from contextlib import contextmanager
 from unittest.mock import Mock, patch
 
-from common.angle_demo import (BIT_MS, DECODE_SAMPLE_MS, HOME_PAN, HOME_TILT, encode_angles,
+from common.angle_demo import (ANGLE_PAYLOAD_BITS, BIT_MS, DECODE_SAMPLE_MS, FRAME_LEN, HOME_PAN, HOME_TILT, encode_angles,
                                payload_from_frame)
-from common.ook_experiment import make_frame
+from common.ook_experiment import HEADER, TRAILING_ZEROS
 from common.ook_frame_decode import decode_captured_frame
 from Rx.angle_demo import ANGLE_BATCH_ROWS, CaptureConflict, LISTEN_NS, Receiver, ServoWrites, serve
 from Rx.arc_bench import PanTilt
@@ -89,7 +89,7 @@ class ReceiverTests(unittest.TestCase):
 
     def test_continuous_mode_ignores_invalid_range_and_saturated_sync_then_recovers(self):
         self.rx.command(dict(cmd='continuous_on', token='s'))
-        self.continuous_samples('0000' + make_frame('1' * 32) + '00')
+        self.continuous_samples('0000' + (HEADER + '1' * ANGLE_PAYLOAD_BITS + TRAILING_ZEROS) + '00')
         frame = encode_angles(61, 23)
         self.continuous_samples(frame[:22])
         self.sensor.registers[BUS_VOLTAGE] = 8191 << 3
@@ -288,10 +288,11 @@ class ReceiverTests(unittest.TestCase):
         bits = '000' + encode_angles(103, 24) + '000'
         self.rx.command(dict(cmd='arm', token=token, bit_ms=bit_ms))
 
-        def decode_after_close(rows, bit_ms):
+        def decode_after_close(rows, bit_ms, payload_bits):
             self.assertFalse(self.sensor_open)
             self.assertEqual(self.events[-1]['kind'], 'angle_samples_end')
-            return decode_captured_frame(rows, bit_ms)
+            self.assertEqual(payload_bits, ANGLE_PAYLOAD_BITS)
+            return decode_captured_frame(rows, bit_ms, payload_bits=payload_bits)
 
         with patch('Rx.angle_demo.decode_captured_frame', side_effect=decode_after_close) as fit:
             self.samples(bits, bit_ms)
@@ -312,7 +313,7 @@ class ReceiverTests(unittest.TestCase):
         self.assertTrue(all(b['kind'] == 'angle_samples' and 1 <= len(b['rows']) <= ANGLE_BATCH_ROWS
                             and b['token'] == token and len(json.dumps(b).encode()) < 4096 for b in batches))
         rows = [r for b in batches for r in b['rows']]
-        self.assertGreaterEqual(len(rows), 65 * bit_ms)
+        self.assertGreaterEqual(len(rows), FRAME_LEN * bit_ms)
         self.assertEqual(self.events[-2]['count'], len(rows))
         for i, (seq, ns, code) in enumerate(rows):
             self.assertEqual((seq, ns, code), (i, start+(i+1)*1_000_000, 550 if (bits+'0')[i//bit_ms]=='1' else 220))
@@ -388,7 +389,7 @@ class ReceiverTests(unittest.TestCase):
                 self.rx.command(dict(cmd='arm', token='bad', bit_ms=bad))
             self.assertFalse(self.sensor_open)
         self.rx.command(dict(cmd='arm', token='slow', bit_ms=100))
-        self.assertGreaterEqual(self.rx.expires - self.now, (65 * 100 + 2000) * 1_000_000)
+        self.assertGreaterEqual(self.rx.expires - self.now, (FRAME_LEN * 100 + 2000) * 1_000_000)
         self.assertEqual(self.rx.wait_seconds(), .001)
         self.assertFalse(self.bus.write.called)
 
@@ -433,9 +434,9 @@ class ReceiverTests(unittest.TestCase):
 
     def test_decoded_out_of_range_payload_is_observable_but_cannot_move(self):
         self.arm()
-        self.samples('00' + make_frame('1' * 32) + '00')
+        self.samples('00' + (HEADER + '1' * ANGLE_PAYLOAD_BITS + TRAILING_ZEROS) + '00')
         self.assertEqual(self.events[-1]['kind'], 'decoded')
-        self.assertEqual(self.events[-1]['pan'], 65535)
+        self.assertEqual((self.events[-1]['pan'], self.events[-1]['tilt']), (255, 63))
         with self.assertRaises(ValueError):
             self.rx.command(dict(cmd='commit', token='T'))
         self.assertIsNone(self.rx.pending_payload)
@@ -579,7 +580,7 @@ class ReceiverTests(unittest.TestCase):
             serve(self.rx, 123, output)
         self.assertFalse(self.sensor_open)
         self.assertEqual(self.sensor.registers[CONFIG], 0x399F)
-        self.assertEqual(self.events, [dict(kind='ready')])
+        self.assertEqual(self.events, [dict(kind='ready', angle_payload_bits=14)])
         self.assertFalse(self.bus.write.called)
 
 

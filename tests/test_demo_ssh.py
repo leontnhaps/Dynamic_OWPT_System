@@ -23,8 +23,15 @@ class DemoSshTests(unittest.TestCase):
         self.rx.events = queue.Queue()
         self.rx.stopping = threading.Event()
 
+    def test_incompatible_receiver_cannot_become_ready(self):
+        for info in ({}, {'angle_payload_bits': 32}):
+            with self.subTest(info=info), self.assertRaises(OSError):
+                self.rx._receive(json.dumps(dict(kind='ready', **info)))
+            self.assertFalse(self.rx.connected)
+            self.assertTrue(self.rx.events.empty())
+
     def test_optical_control_commands_cannot_carry_a_pose(self):
-        self.rx._receive(b'{"kind":"ready"}')
+        self.rx._receive(b'{"kind":"ready","angle_payload_bits":14}')
         for command in ('arm', 'home', 'cancel', 'measure', 'finish_angle', 'commit', 'continuous_on', 'continuous_off'):
             self.rx.send(command, 'request-1')
             self.assertEqual(self.rx.commands.get_nowait(), {'cmd': command, 'token': 'request-1'})
@@ -37,8 +44,8 @@ class DemoSshTests(unittest.TestCase):
 
     def test_continuous_receipt_requires_matching_optical_payload_and_two_writes(self):
         with self.assertRaises(OSError):
-            self.rx._receive(json.dumps(dict(kind='ready', continuous_active=True)))
-        self.rx._receive(json.dumps(dict(kind='ready', continuous_active=True, continuous_token='s')))
+            self.rx._receive(json.dumps(dict(kind='ready', angle_payload_bits=14, continuous_active=True)))
+        self.rx._receive(json.dumps(dict(kind='ready', angle_payload_bits=14, continuous_active=True, continuous_token='s')))
         event = dict(kind='continuous_applied', token='s', pan=40, tilt=14, rx_monotonic_ns=9000,
                      rx_payload_bits=payload_from_frame(encode_angles(40, 14)),
                      servo_writes=[[1, 2, 0, 40, '', 'continuous_applied'], [2, 3, 1, 14, '', 'continuous_applied']])
@@ -51,19 +58,19 @@ class DemoSshTests(unittest.TestCase):
             self.rx._receive(json.dumps(dict(kind='continuous_started', token='s', bus=3, address=64,
                                              config=8606, sample_ms=1, interval_ms=1, bit_ms=12)))
 
-    def test_decoded_can_report_corrupted_uint16_but_applied_must_be_in_range(self):
-        self.rx._receive(b'{"kind":"ready"}')
+    def test_decoded_can_report_invalid_compact_angles_but_applied_must_be_in_range(self):
+        self.rx._receive(b'{"kind":"ready","angle_payload_bits":14}')
         self.rx.events.get_nowait()
-        event = dict(kind='decoded', token='1', pan=65535, tilt=65535, rx_payload_bits='1' * 32)
+        event = dict(kind='decoded', token='1', pan=255, tilt=63, rx_payload_bits='1' * 14)
         self.rx._receive(json.dumps(event))
-        self.assertEqual(self.rx.events.get_nowait()['rx_payload_bits'], '1' * 32)
-        for override in [dict(rx_payload_bits='00'), dict(rx_payload_bits='2' * 32),
-                         dict(pan=65536), dict(kind='applied')]:
+        self.assertEqual(self.rx.events.get_nowait()['rx_payload_bits'], '1' * 14)
+        for override in [dict(rx_payload_bits='00'), dict(rx_payload_bits='2' * 14),
+                         dict(pan=256), dict(tilt=64), dict(kind='applied')]:
             with self.assertRaises(OSError):
                 self.rx._receive(json.dumps(dict(event, **override)))
 
     def test_xyz_ssh_request_and_reply_require_both_bounded_axes_and_matching_writes(self):
-        self.rx._receive(b'{"kind":"ready"}')
+        self.rx._receive(b'{"kind":"ready","angle_payload_bits":14}')
         self.rx.events.get_nowait()
         self.rx.move_xyz('station-3', 62, 23)
         self.assertEqual(self.rx.commands.get_nowait(), dict(cmd='move_xyz', token='station-3', pan=62, tilt=23))
@@ -83,7 +90,7 @@ class DemoSshTests(unittest.TestCase):
         self.assertTrue(self.rx.events.empty())
 
     def test_selected_rate_and_raw_angle_chunks_round_trip_without_pose_fields(self):
-        self.rx._receive(b'{"kind":"ready"}')
+        self.rx._receive(b'{"kind":"ready","angle_payload_bits":14}')
         self.rx.events.get_nowait()
         self.rx.arm_angle('A', 8)
         self.assertEqual(self.rx.commands.get_nowait(), dict(cmd='arm', token='A', bit_ms=8))
@@ -109,7 +116,7 @@ class DemoSshTests(unittest.TestCase):
                 self.rx._receive(json.dumps(event))
 
     def test_jog_carries_only_bounded_relative_steps_and_checks_reply(self):
-        self.rx._receive(b'{"kind":"ready"}')
+        self.rx._receive(b'{"kind":"ready","angle_payload_bits":14}')
         self.rx.events.get_nowait()
         self.rx.jog('J', 5, -1)
         self.assertEqual(self.rx.commands.get_nowait(), dict(cmd='jog', token='J', pan_step=5, tilt_step=-1))
@@ -126,7 +133,7 @@ class DemoSshTests(unittest.TestCase):
                 self.rx._receive(json.dumps(dict(reply, **invalid)))
 
     def test_same_connection_accepts_matching_raw_sampler_protocol(self):
-        self.rx._receive(b'{"kind":"ready"}')
+        self.rx._receive(b'{"kind":"ready","angle_payload_bits":14}')
         self.rx.events.get_nowait()
         self.rx.send('raw 2', 'run1')
         self.assertEqual(self.rx.commands.get_nowait(), dict(cmd='start', token='run1', interval_ms=2))
@@ -146,7 +153,7 @@ class DemoSshTests(unittest.TestCase):
             self.rx._receive(b'{"kind":"started","token":"run1","bus":1,"address":64,"config":8606,"interval_ms":2}')
 
     def test_voltage_stream_preserves_rx_time_and_rejects_malformed_rows(self):
-        self.rx._receive(b'{"kind":"ready"}')
+        self.rx._receive(b'{"kind":"ready","angle_payload_bits":14}')
         self.rx.events.get_nowait()
         self.rx._receive(b'{"kind":"voltage","token":"t","seq":101,"rx_monotonic_ns":5555,"bus_raw":777}')
         sample = self.rx.events.get_nowait()
@@ -161,7 +168,7 @@ class DemoSshTests(unittest.TestCase):
     def test_failed_arm_still_allows_home_and_unsolicited_ack_fails(self):
         with self.assertRaises(OSError):
             self.rx._receive(b'{"kind":"applied","token":"1","pan":103,"tilt":20}')
-        self.rx._receive(b'{"kind":"ready"}')
+        self.rx._receive(b'{"kind":"ready","angle_payload_bits":14}')
         self.rx._receive(b'{"kind":"error","token":"1","message":"INA219 unavailable"}')
         self.rx._receive(b'{"kind":"home","token":"2","pan":103,"tilt":20}')
         self.assertTrue(self.rx.connected)

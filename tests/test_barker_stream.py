@@ -2,12 +2,12 @@ import math
 import random
 import unittest
 
-from common.angle_demo import BIT_MS, encode_angles
+from common.angle_demo import ANGLE_PAYLOAD_BITS, BIT_MS, encode_angles
 from common.ook_experiment import SYNC_WORD, THRESHOLD_BITS, TRAILING_ZEROS
 from common.ook_frame_decode import BarkerStreamDecoder
 
 
-PAYLOAD = f'{103:016b}{20:016b}'
+PAYLOAD = f'{103:08b}{20:06b}'
 COMMAND = encode_angles(103, 20)
 
 
@@ -27,7 +27,7 @@ def waveform(bits, *, phase=173.31, start=0, stop=None, high=4.7, drops=()):
 
 
 def receive(samples):
-    decoder = BarkerStreamDecoder(BIT_MS)
+    decoder = BarkerStreamDecoder(BIT_MS, payload_bits=ANGLE_PAYLOAD_BITS)
     return [payload for t, v in samples if (payload := decoder.feed(t, v)) is not None]
 
 
@@ -38,7 +38,7 @@ class BarkerStreamTests(unittest.TestCase):
             with self.subTest(phase=phase):
                 stream = COMMAND * 2 + other
                 self.assertEqual(receive(waveform(stream, phase=phase)),
-                                 [PAYLOAD, PAYLOAD, f'{180:016b}{35:016b}'])
+                                 [PAYLOAD, PAYLOAD, f'{180:08b}{35:06b}'])
 
     def test_missing_or_unusable_training_does_not_acquire(self):
         self.assertEqual(COMMAND, THRESHOLD_BITS + SYNC_WORD + PAYLOAD + TRAILING_ZEROS)
@@ -66,11 +66,11 @@ class BarkerStreamTests(unittest.TestCase):
         self.assertEqual(receive((ms / 1000, v) for ms, v in enumerate(volts)), [])
 
     def test_rejects_corrupt_sync_tail_partial_frames_and_recovers(self):
-        for bit in (19, 22, 28, 61, 64):
+        for bit in (19, 22, 28, len(COMMAND)-4, len(COMMAND)-1):
             broken = COMMAND[:bit] + str(1 - int(COMMAND[bit])) + COMMAND[bit+1:]
             self.assertEqual(receive(waveform(broken + COMMAND)), [PAYLOAD], bit)
-        self.assertEqual(receive(waveform(COMMAND, stop=173.31 + 62 * BIT_MS)), [])
-        for bit in (18, 45, 63):
+        self.assertEqual(receive(waveform(COMMAND, stop=173.31 + (len(COMMAND)-3) * BIT_MS)), [])
+        for bit in (18, 35, len(COMMAND)-2):
             gap = 173.31 + bit * BIT_MS
             samples = waveform(COMMAND * 2, drops=[(gap, gap + 14)])
             self.assertEqual(receive(samples), [PAYLOAD], bit)
