@@ -420,7 +420,7 @@ class OokPanel(OokExperimentMixin, ttk.Frame):
     def ir(self, level):
         if self.busy or self.pending:
             raise ValueError('레이저 OFF 및 응답 확인 후 IR을 변경하세요.')
-        self.request(dict(cmd='ir_cut', level=level))
+        return self.request(dict(cmd='ir_cut', level=level))
 
     def off(self):
         if self.arc is not None and self.arc.active:

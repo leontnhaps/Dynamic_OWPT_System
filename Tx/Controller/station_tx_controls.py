@@ -14,6 +14,7 @@ class StationTxControls(ttk.LabelFrame):
         self.panel = panel
         self.app = panel.app
         self.light = self.light_request = self.motion = None
+        self.ir_request = None
         self.manual_on = False
         self.recover_off = False
         self.frame_target = None
@@ -21,6 +22,7 @@ class StationTxControls(ttk.LabelFrame):
         self.step = tk.IntVar(self, value=1)
         self.notice = tk.StringVar(self, value='레이저 OFF에서 Tx 자세를 조절하세요.')
         self.readout = tk.StringVar(self, value='Tx GPIO 상태 미확인')
+        self.ir_state = tk.StringVar(self, value='IR 미확인')
         row = ttk.Frame(self)
         row.pack(anchor='w')
         ttk.Button(row, text='Tx 0°, 0°', command=lambda: self.jog(None)).pack(side='left')
@@ -34,11 +36,16 @@ class StationTxControls(ttk.LabelFrame):
         ttk.Button(row, text='레이저 OFF', command=self.off).pack(side='left')
         ttk.Button(row, text='Tx 상태 조회', command=self.refresh).pack(side='left', padx=2)
         ttk.Label(row, textvariable=self.readout).pack(side='left', padx=5)
-        ttk.Label(self, textvariable=self.notice).pack(anchor='w')
+        camera = ttk.Frame(self)
+        camera.pack(anchor='w')
+        ttk.Button(camera, text='IR Camera ON (야간)', command=lambda: self.camera_ir(1)).pack(side='left')
+        ttk.Button(camera, text='IR Camera OFF (주간)', command=lambda: self.camera_ir(0)).pack(side='left', padx=2)
+        ttk.Label(camera, textvariable=self.ir_state).pack(side='left', padx=5)
+        ttk.Label(camera, textvariable=self.notice).pack(side='left', padx=5)
 
     @property
     def busy(self):
-        return self.motion is not None or self.light_request is not None
+        return self.motion is not None or self.light_request is not None or self.ir_request is not None
 
     @property
     def owns_output(self):
@@ -103,6 +110,26 @@ class StationTxControls(ttk.LabelFrame):
         self.light = level
         label = {None: '미확인', 0: 'OFF', 1: 'ON'}[level]
         self.readout.set('Tx GPIO ' + label)
+
+    def camera_ir(self, level):
+        try:
+            self.panel.ready_tx_motion()
+            e = self.app.ook
+            if not e.online or not e.hardware or e.hardware.get('simulated') is not False:
+                raise ValueError('실제 Tx 연결과 상태 응답을 확인하세요.')
+            if self.owns_output or self.busy:
+                raise ValueError('레이저 OFF 및 Tx 조작 응답 확인 후 IR을 변경하세요.')
+            token = e.ir(level)
+            if not token:
+                raise OSError('Tx IR 전환 요청 전송 실패')
+            self.ir_request = (token, level)
+            self.ir_state.set('IR 전환 응답 대기')
+        except (ValueError, OSError) as exc:
+            self.notice.set(str(exc))
+
+    def _show_ir(self, level):
+        modes = {0: 'IR OFF · 주간', 1: 'IR ON · 야간'}
+        self.ir_state.set(modes.get(level, 'IR 미확인') if type(level) is int else 'IR 미확인')
 
     def on(self):
         try:
@@ -229,8 +256,26 @@ class StationTxControls(ttk.LabelFrame):
             self.session_reset_at = time.monotonic()
             self.panel.prepared = False
             self.motion = self.light_request = None
+            self.ir_request = None
+            self._show_ir(None)
             self._light(None)
             return
+        if self.ir_request and token == self.ir_request[0]:
+            _, expected = self.ir_request
+            self.ir_request = None
+            level = event.get('ir_gpio_level')
+            hardware = self.app.ook.hardware or {}
+            if (kind == 'ir_cut' and self.app.ook.online and hardware.get('simulated') is False
+                    and type(level) is int and level == expected):
+                self._show_ir(level)
+                self.notice.set('Tx IR 전환 응답 확인')
+            else:
+                self._show_ir(None)
+                self.notice.set(event.get('message') or 'IR 전환 미확인 · Tx 상태를 조회하세요.')
+        elif not self.ir_request and kind in ('hardware', 'ir_cut'):
+            hardware = event if kind == 'hardware' else self.app.ook.hardware or {}
+            level = event.get('ir_gpio_level') if self.app.ook.online and hardware.get('simulated') is False else None
+            self._show_ir(level)
         if kind == 'hardware':
             try:
                 level, _ = self.confirmed_light(event, token)
@@ -274,6 +319,12 @@ class StationTxControls(ttk.LabelFrame):
 
     def tick(self):
         now = time.monotonic()
+        if self.ir_request:
+            pending = self.app.ook.pending
+            if not pending or pending[0] != self.ir_request[0]:
+                self.ir_request = None
+                self._show_ir(None)
+                self.notice.set('IR 전환 응답 미확인 · Tx 상태를 조회하세요.')
         if self.motion and now - self.motion['sent'] > 5:
             self.motion = None
             self.notice.set('Tx 서보 응답 시간 초과 · 다음 이동은 새 상태를 조회합니다.')

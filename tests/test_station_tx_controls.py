@@ -5,6 +5,7 @@ from unittest.mock import Mock
 
 from common.tx_setup import TX_OPERATING_LIMITS
 from tests import test_ook_panel as panel_fixture
+from Tx.Controller.point_comparison_panel import PointComparisonPanel
 from Tx.Controller.station_tx_controls import StationTxControls
 
 
@@ -21,11 +22,13 @@ class StationTxControlsTests(unittest.TestCase):
         self.c = StationTxControls.__new__(StationTxControls)
         self.c.app, self.c.panel = self.app, self.panel
         self.c.light = self.c.light_request = self.c.motion = None
+        self.c.ir_request = None
         self.c.manual_on = False
         self.c.recover_off = False
         self.c.frame_target = self.c.session_reset_at = None
         self.c.step = panel_fixture.Value(1)
         self.c.readout = panel_fixture.Value()
+        self.c.ir_state = panel_fixture.Value('IR 미확인')
         self.c.notice = panel_fixture.Value()
 
     def emit(self, kind, token, **fields):
@@ -51,6 +54,72 @@ class StationTxControlsTests(unittest.TestCase):
         cmd = self.last_request()
         self.emit('servo', cmd['request_id'], operation=cmd['cmd'], available=True, simulated=False,
                   limits=limits, commanded=commanded, state=state)
+
+    def test_ir_switch_uses_existing_level_command_and_waits_for_matching_pi_reply(self):
+        self.status(0)
+        for level, label in [(1, 'IR ON · 야간'), (0, 'IR OFF · 주간')]:
+            with self.subTest(level=level):
+                self.c.camera_ir(level)
+                request = self.last_request()
+                token = request['request_id']
+                self.assertEqual(request, dict(cmd='ir_cut', level=level, request_id=token))
+                self.assertEqual(self.c.ir_request, (token, level))
+                self.assertNotEqual(self.c.ir_state.get(), label)
+                self.assertTrue(self.c.busy)
+                count = self.app.send.call_count
+                self.c.camera_ir(1-level)
+                self.assertEqual(self.app.send.call_count, count)
+                self.emit('ir_cut', 'older-token', ir_gpio_level=1-level, laser_gpio_level=0)
+                self.assertEqual(self.c.ir_request, (token, level))
+                self.emit('ir_cut', token, ir_gpio_level=level, laser_gpio_level=0)
+                self.assertIsNone(self.c.ir_request)
+                self.assertFalse(self.c.busy)
+                self.assertFalse(self.c.owns_output)
+                self.assertEqual(self.c.light, 0)
+                self.assertEqual(self.c.ir_state.get(), label)
+        self.assertEqual(self.app.send.call_count, 2)
+
+    def test_ir_state_reflects_hardware_and_other_tab_and_resets_on_disconnect(self):
+        self.emit('hardware', 'status', simulated=False, pattern_active=False,
+                  laser_gpio_level=0, ir_gpio_level=1, gpio_revision=4)
+        self.assertEqual(self.c.ir_state.get(), 'IR ON · 야간')
+        self.emit('ir_cut', None, ir_gpio_level=0, laser_gpio_level=0)
+        self.assertEqual(self.c.ir_state.get(), 'IR OFF · 주간')
+        self.emit('network', None, port=7600, state='disconnected')
+        self.assertEqual(self.c.ir_state.get(), 'IR 미확인')
+        self.app.send.assert_not_called()
+
+    def test_ir_error_and_timeout_do_not_confirm_camera_mode_or_issue_other_commands(self):
+        self.c.camera_ir(1)
+        first = self.last_request()['request_id']
+        self.emit('error', first, message='GPIO unavailable')
+        self.assertIsNone(self.c.ir_request)
+        self.assertEqual(self.c.ir_state.get(), 'IR 미확인')
+
+        self.c.camera_ir(1)
+        token, started, operation = self.e.pending
+        self.assertNotEqual(token, first)
+        self.e.pending = (token, started-10, operation)
+        self.e.tick_capture()
+        self.c.tick()
+        self.assertIsNone(self.c.ir_request)
+        self.assertFalse(self.c.busy)
+        self.assertEqual(self.c.ir_state.get(), 'IR 미확인')
+        self.assertEqual([call.args[0]['cmd'] for call in self.app.send.call_args_list],
+                         ['ir_cut', 'ir_cut'])
+
+    def test_ir_switch_does_not_interrupt_point_measurement_or_ook_experiment(self):
+        self.panel.off_token = None
+        self.panel.phase = 'light_after'
+        self.panel.ready_tx_motion = lambda: PointComparisonPanel.ready_tx_motion(self.panel)
+        self.c.camera_ir(1)
+        self.assertEqual(self.panel.phase, 'light_after')
+        self.panel.phase = None
+        self.e.experiment = object()
+        self.c.camera_ir(1)
+        self.assertIsNone(self.c.ir_request)
+        self.panel.stop.assert_not_called()
+        self.app.send.assert_not_called()
 
     def test_ten_second_measurement_brackets_read_only_and_confirm_same_gpio_revision(self):
         with self.assertRaises(ValueError):
