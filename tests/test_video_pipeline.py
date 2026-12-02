@@ -22,6 +22,7 @@ class VideoPipelineTests(unittest.TestCase):
         a.closing=False;a.current=None;a.status=Mock();a.status_mark=0
         a.record=Mock();a.mark=10;a.previous=0;a.fps=30
         a.servo=Mock();a.ook=Mock();a.angle_demo=Mock()
+        a.grid_panel=Mock()
         a.tabs.cget.return_value=300
         a.tabs.nametowidget.return_value.winfo_reqheight.return_value=300
         a.detection=Mock(name='detection');a.timing=Mock(name='timing')

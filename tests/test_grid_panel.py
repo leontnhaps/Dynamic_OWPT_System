@@ -1,0 +1,133 @@
+"""Run the grid state machine with device replies and temporary on-disk captures."""
+import io
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock
+
+from PIL import Image
+
+from common.angle_demo import VOLTAGE_SAMPLE_MS
+from common.trajectory_grid import lookup_next
+from common.tx_setup import TX_CAMERA_SETTINGS, TX_OPERATING_LIMITS
+from tests.test_ook_panel import Value
+from Tx.Controller.grid_panel import GridPanel
+
+
+class GridPanelFlow(unittest.TestCase):
+    def setUp(self):
+        work = TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        p = self.panel = GridPanel.__new__(GridPanel)
+        p.task = p.token = p.writer = p.voltage = None
+        p.demo = Mock(owns_output=False, rx=Mock(port='rx'), target=Value('rx'), last_servo_pose=(103, 20))
+        p.demo.tx_controls.light_level.return_value = 0
+        p.fields = {k: Value(str(v)) for k, v in dict(
+            point=1, step_deg=5, period_s=.72, pan_min=0, pan_max=1, tilt_min=0, tilt_max=0,
+            dataset='test', settle_s=0, off_s=.1, on_s=.1).items()}
+        p.live, p.status = Value(), Value()
+        p.lock = Mock()
+        p.progress = Mock(__setitem__=Mock())
+        self.commands = []
+        self.revision = 0
+        self.level = None
+
+        def send(command):
+            self.commands.append(command)
+            if command['cmd'] in ('servo_status', 'move'):
+                p.app.servo.pending = command
+            return True
+
+        size = TX_CAMERA_SETTINGS['width'], TX_CAMERA_SETTINGS['height']
+        jpg = io.BytesIO()
+        Image.new('RGB', size).save(jpg, 'JPEG')
+        self.jpeg = jpg.getvalue()
+        p.app = SimpleNamespace(servo=SimpleNamespace(pending=None, request=send),
+                                stationary=Mock(active=False, preparing=False),
+                                timing=Mock(active=False, preparing=False, profile=Mock(running=False)),
+                                ook=Mock(busy=False, pending=None), size=size, send=send,
+                                stage_dir=lambda stage: Path(work.name) / stage)
+        self.frame(None)
+        p.start_scan()
+        self.reply('laser', 0)
+        self.reply('servo_status')
+        self.reply('move')
+
+    def frame(self, pose, age=0):
+        meta = dict(session='test', simulated=False, requested=TX_CAMERA_SETTINGS,
+                    laser_gpio_level=self.level, gpio_revision=self.revision, ir_gpio_level=0,
+                    servo_at_capture_start=dict(commanded=pose))
+        self.panel.app.current = self.jpeg, meta, time.monotonic()-age, time.time_ns()
+
+    def reply(self, action, level=None):
+        p = self.panel
+        self.assertEqual(len(self.commands), 1, p.status.get())
+        cmd = self.commands.pop()
+        self.assertEqual(cmd['cmd'], action)
+        token = cmd['request_id']
+        if action == 'laser':
+            self.assertEqual(cmd['value'], level)
+            self.revision += 1
+            self.level = level
+            event = dict(event='laser', laser_gpio_level=level, gpio_revision=self.revision)
+        else:
+            event = dict(event='servo', operation=action, simulated=False,
+                         available=True, limits=TX_OPERATING_LIMITS)
+            if action == 'move':
+                self.assertEqual(self.level, 0, 'Laser OFF must be acknowledged before moving')
+                self.pose = {k: cmd[k] for k in ('pan', 'tilt', 'speed', 'acc')}
+                self.pose['command_id'] = token
+                event.update(state='serial_written', commanded=self.pose)
+            p.app.servo.pending = None
+        p.event(dict(event, request_id=token))
+        p.tick()
+
+    def measure(self, raw):
+        p = self.panel
+        token = p.voltage.token
+        p.on_rx(dict(kind='started', token=token, interval_ms=VOLTAGE_SAMPLE_MS))
+        for seq in range(100 // VOLTAGE_SAMPLE_MS + 1):
+            p.on_rx(dict(kind='sample', token=token, seq=seq, bus_raw=raw,
+                         rx_monotonic_ns=seq*VOLTAGE_SAMPLE_MS*1_000_000))
+        p.on_rx(dict(kind='stopped', token=token))
+        for pose, age in [(dict(self.pose, command_id='previous'), 0), (self.pose, 1)]:
+            self.frame(pose, age)
+            p.tick()
+            p.tick()
+            self.assertFalse(self.commands, 'Stale frame advanced the scan')
+        self.frame(self.pose)
+        p.tick()
+        p.tick()
+
+    def test_two_cells_share_one_baseline_and_wait_for_fresh_images(self):
+        p = self.panel
+        self.measure(250)
+        self.reply('laser', 1)
+        self.measure(500)
+        self.reply('laser', 0)
+        self.reply('move')
+        self.reply('laser', 1)
+        self.measure(750)
+        self.reply('laser', 0)
+        self.assertIsNone(p.task)
+        for pan, gain in ((0, 1), (1, 2)):
+            cell = lookup_next(p.dataset(), 72, pan, 0)
+            self.assertEqual(cell['status'], 'ok', p.status.get())
+            self.assertEqual(cell['net_v'], gain)
+            self.assertEqual(Path(cell['image']).read_bytes(), self.jpeg)
+
+    def test_stop_during_on_measurement_ignores_late_events(self):
+        p = self.panel
+        self.measure(250)
+        self.reply('laser', 1)
+        token = p.voltage.token
+        p.stop_scan()
+        p.demo.tx_controls.off.assert_called_once()
+        p.demo.rx.send.assert_called_with('stop', token)
+        p.on_rx(dict(kind='started', token=token, interval_ms=VOLTAGE_SAMPLE_MS))
+        p.tick()
+        self.assertIsNone(p.task)
+        self.assertFalse(self.commands)
+        self.assertEqual(lookup_next(p.dataset(), 72, 0, 0)['status'], 'incomplete_point')

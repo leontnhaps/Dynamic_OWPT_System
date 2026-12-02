@@ -83,7 +83,7 @@ class ServoPanel(ttk.Frame):
             raise ValueError('이전 요청의 응답을 기다리고 있습니다.')
         if not self.online:
             raise ValueError('Pi 제어 연결을 확인하세요.')
-        token = uuid.uuid4().hex
+        token = cmd.get('request_id') or uuid.uuid4().hex
         cmd = dict(cmd,request_id=token)
         if self.app.send(cmd):
             self.pending = (token,time.monotonic(),cmd['cmd'])

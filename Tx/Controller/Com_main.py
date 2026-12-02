@@ -18,6 +18,7 @@ from Tx.Controller.timing_panel import TimingPanel
 from Tx.Controller.stationary_panel import StationaryPanel
 from Tx.Controller.ook_panel import OokPanel
 from Tx.Controller.point_comparison_panel import PointComparisonPanel
+from Tx.Controller.grid_panel import GridPanel
 from Tx.Controller.bench_pose import CAMERA
 
 
@@ -54,6 +55,8 @@ class App:
         self.ook=OokPanel(tabs,self);tabs.add(self.ook,text='OOK 속도 (M4-4 · M6-4)')
         self.angle_demo = PointComparisonPanel(tabs, self)
         tabs.add(self.angle_demo, text='Rx 종합 (속도 · 각도 · 전압)')
+        self.grid_panel = GridPanel(tabs, self)
+        tabs.add(self.grid_panel, text='궤적 데이터 수집')
         row=ttk.Frame(camera_tab,padding=10);row.pack(fill='x');self.values={}
         for i,(name,value) in enumerate([('width','1296'),('height','972'),('fps','30'),('quality','80'),('shutter_speed',''),('analogue_gain','')]):
             ttk.Label(row,text=name).grid(row=0,column=i)
@@ -82,8 +85,13 @@ class App:
         def show_preview(event=None):
             nonlocal previous_tab
             if previous_tab == str(self.ook) and tabs.select()!=previous_tab: self.ook.leave()
+            if previous_tab == str(self.grid_panel) and tabs.select()!=previous_tab:
+                self.grid_panel.leave()
+            if (previous_tab == str(self.angle_demo) and tabs.select() == str(self.grid_panel)
+                    and (self.angle_demo.phase or self.angle_demo.owns_output or self.angle_demo.tx_controls.busy)):
+                self.angle_demo.leave()
             previous_tab = tabs.select()
-            if tabs.select() == str(self.angle_demo):
+            if tabs.select() in (str(self.angle_demo),str(self.grid_panel)):
                 self.angle_demo.selected = True
             elif self.angle_demo.selected:
                 self.angle_demo.leave()
@@ -133,6 +141,10 @@ class App:
         stationary=getattr(self,'stationary',None)
         ook=getattr(self,'ook',None)
         action=cmd.get('cmd')
+        grid = getattr(self,'grid_panel',None)
+        if grid and grid.blocks(cmd):
+            self.record(dict(event='command_blocked',reason='궤적 데이터 수집 중',command=cmd))
+            return False
         demo = getattr(self, 'angle_demo', None)
         if demo is not None and demo.owns_output:
             own_pattern = action == 'laser_pattern' and demo.allows_pattern(cmd.get('request_id'))
@@ -205,6 +217,7 @@ class App:
                 self.stationary.event(event)
                 self.ook.event(event)
                 self.angle_demo.event(event)
+                self.grid_panel.event(event)
                 if kind=='network':self.links[str(event['port'])]=event['state']
                 if kind in ('hello','agent'):self.links['Pi']=event.get('agent_state',event.get('state'))
                 if kind=='pong':
@@ -225,6 +238,7 @@ class App:
                 self.current=frame
                 self.timing.profile.received(frame,count)
             except (ValueError,OSError) as exc:self.record(dict(event='decode_error',message=str(exc)))
+        self.grid_panel.tick()
         # Submit inference and consume results before any image rendering.
         self.detection.guard(self.detection.poll)
         self.timing.guard(self.timing.poll)
@@ -236,7 +250,7 @@ class App:
             self.status_mark=now
             age=now-self.current[2];meta=self.current[1]
             status = f'{"SIMULATION | " if meta["simulated"] else ""}Frame {meta["seq"]} | {self.size} | receive {self.fps:.1f} fps | last receive {age:.2f}s ago'
-            if self.tabs.select() == str(self.angle_demo):
+            if self.tabs.select() in (str(self.angle_demo),str(self.grid_panel)):
                 if self.size == (CAMERA.width, CAMERA.height):
                     status += f' | 레이저 중심 ({CAMERA.laser_u:g}, {CAMERA.laser_v:g}) px'
                 else:
@@ -258,7 +272,7 @@ class App:
             elif self.current and self.preview_area.winfo_ismapped():
                 bounds=(max(1,self.preview_area.winfo_width()-4),
                         max(1,self.preview_area.winfo_height()-4))
-                show_laser_center = selected == str(self.angle_demo)
+                show_laser_center = selected in (str(self.angle_demo),str(self.grid_panel))
                 preview_key=(self.current[2],bounds,show_laser_center)
                 if preview_key!=self.preview_frame:
                     with Image.open(io.BytesIO(self.current[0])) as source:
@@ -277,6 +291,7 @@ class App:
 
     def close(self):
         self.closing=True
+        self.grid_panel.leave()
         self.angle_demo.close()
         self.ook.close()
         self.stationary.close()

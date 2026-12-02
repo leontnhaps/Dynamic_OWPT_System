@@ -415,6 +415,9 @@ class PointComparisonPanel(AngleDemoPanel):
                 self.status.set(row['reason'])
 
     def on_rx(self, event):
+        if str(event.get('token')).startswith('grid-v-'):
+            self.app.grid_panel.on_rx(event)
+            return
         kind = event['kind']
         if (self.phase == 'xyz_ssh' and event.get('token') == self.token
                 and kind in ('error', 'timeout', 'cancelled')):
