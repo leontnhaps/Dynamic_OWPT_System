@@ -19,6 +19,9 @@ class StationTxControlsTests(unittest.TestCase):
         self.e.hardware = dict(simulated=False, pattern_active=False, laser_gpio_level=0)
         self.panel = SimpleNamespace(app=self.app, ready_tx_motion=Mock(), tx_moved=Mock(),
                                      phase=None, method=None, stop=Mock())
+        self.app.servo = SimpleNamespace(pending=None)
+        self.panel.inputs = SimpleNamespace(fields={key: panel_fixture.Value('0') for key in ('tx_p0', 'tx_t0')})
+        self.panel.save_tx_zero = Mock()
         self.c = StationTxControls.__new__(StationTxControls)
         self.c.app, self.c.panel = self.app, self.panel
         self.c.light = self.c.light_request = self.c.motion = None
@@ -30,6 +33,7 @@ class StationTxControlsTests(unittest.TestCase):
         self.c.readout = panel_fixture.Value()
         self.c.ir_state = panel_fixture.Value('IR 미확인')
         self.c.notice = panel_fixture.Value()
+        self.c.angles = panel_fixture.Value()
 
     def emit(self, kind, token, **fields):
         packet = dict(event=kind, request_id=token, **fields)
@@ -226,6 +230,33 @@ class StationTxControlsTests(unittest.TestCase):
         self.assertEqual((move['cmd'], move['pan'], move['tilt']), ('move', 0, 0))
         self.c.leave()
         self.assertFalse(self.c.busy)
+
+    def test_set_zero_uses_confirmed_frame_and_never_sends_commands(self):
+        command = dict(pan=-3, tilt=2, command_id='old')
+        self.app.current[1].update(session='live', servo_at_capture_start=dict(commanded=command, simulated=False))
+        self.c.event(dict(event='servo', operation='move', state='serial_written',
+                          request_id='latest', commanded=dict(pan=-3, tilt=2)))
+        self.c.set_zero()
+        self.panel.save_tx_zero.assert_not_called()
+        command['command_id'] = 'latest'
+        self.c.set_zero()
+        self.panel.save_tx_zero.assert_called_once_with(-3, 2)
+        self.c.set_zero(reset=True)
+        self.panel.save_tx_zero.assert_called_with(0, 0)
+        self.app.send.assert_not_called()
+
+    def test_home_uses_yolo_reference_and_respects_raw_servo_limits(self):
+        self.panel.inputs.fields['tx_p0'].set('-3')
+        self.panel.inputs.fields['tx_t0'].set('2')
+        self.c.jog(None)
+        self.status(0, token=self.last_request()['request_id'])
+        self.servo(limits=dict(TX_OPERATING_LIMITS, pan_min=-1))
+        self.assertEqual(self.last_request()['cmd'], 'servo_status')
+        self.c.jog(None)
+        self.status(0, token=self.last_request()['request_id'])
+        self.servo(limits=TX_OPERATING_LIMITS)
+        move = self.last_request()
+        self.assertEqual((move['cmd'], move['pan'], move['tilt']), ('move', -3, 2))
 
     def test_no_move_after_leave_or_late_response_and_no_on_with_simulated_tx(self):
         self.c.jog('pan', 1)

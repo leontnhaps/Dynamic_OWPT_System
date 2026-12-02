@@ -5,7 +5,7 @@ import time
 import tkinter as tk
 from tkinter import ttk
 
-from common.angle_demo import HOME_PAN, HOME_TILT, MAX_PAN, MAX_TILT, RX_VIEWPOINT
+from common.angle_demo import HOME_PAN, HOME_TILT, MAX_PAN, MAX_TILT, RX_VIEWPOINT, validate_angles
 from common.model_paths import resolve_yolo_path
 from common.pv_detection import TARGET_SELECTION, fresh
 from common.tx_bearing import BEARING_MODEL, commanded_bearing
@@ -44,7 +44,9 @@ def servo_pose(azimuth, elevation, station):
     pan_relative = PAN_SIGN[station['rx_pan_plus']] * yaw
     tilt_relative = TILT_SIGN[station['rx_tilt_plus']] * pitch
     angles = [int(math.copysign(math.floor(abs(v) + 0.5), v)) for v in (pan_relative, tilt_relative)]
-    pan, tilt = HOME_PAN + angles[0], HOME_TILT + angles[1]
+    home_pan, home_tilt = station.get('rx_home_deg', (HOME_PAN, HOME_TILT))
+    validate_angles(home_pan, home_tilt)
+    pan, tilt = home_pan + angles[0], home_tilt + angles[1]
     if not 0 <= pan <= MAX_PAN or not 0 <= tilt <= MAX_TILT:
         raise ValueError(f'추정 서보각 Pan {pan}°, Tilt {tilt}°가 가동범위를 벗어났습니다.')
     return pan, tilt, {'rx_bearing_right_deg': yaw, 'rx_elevation_up_deg': pitch,
@@ -201,7 +203,7 @@ class BenchPoseInputs(ttk.Frame):
                 or not 0 <= intrinsics[3] < CAMERA.height):
             raise ValueError('초점거리는 양수, 주점은 기준 영상 내부여야 합니다.')
         return dict(point_id=point_id, rx_minus_tx_m=xyz, room_axes='Tx origin: +X right, +Y front, +Z up',
-                    rx_viewpoint=RX_VIEWPOINT,
+                    rx_viewpoint=RX_VIEWPOINT, rx_home_deg=list(self.master.rx_home),
                     rx_pan_plus=f['rx_pan_plus'], rx_tilt_plus=f['rx_tilt_plus'],
                     rx_axes_observed=self.rx_axes_observed.get(),
                     tx_pan_plus=f['tx_pan_plus'], tx_tilt_plus=f['tx_tilt_plus'],

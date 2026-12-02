@@ -76,6 +76,31 @@ class StationaryPointFlow(unittest.TestCase):
         self.assertIsNone(p.last_servo_pose)
         self.assertIsNone(p.pose_method)
 
+    def test_custom_zero_rebases_xyz_and_returns_via_verified_ssh(self):
+        p = self.panel
+        p.zero_path('rx').parent.mkdir(exist_ok=True)
+        p.refresh_home = Mock()
+        p.applied_pose(106, 18)
+        p.save_rx_zero()
+        self.assertEqual(p.rx_home, (106, 18))
+        self.assertEqual(p.pose_method, 'baseline')
+        p.rx.move_xyz.assert_not_called()
+        p.rx_home = (103, 20)
+        p.load_zeros()
+        self.assertEqual(p.rx_home, (106, 18))
+        station = dict(rx_minus_tx_m=[0, 6.3, .4], rx_home_deg=p.rx_home,
+                       rx_home_yaw_deg=0, rx_pan_plus='왼쪽', rx_tilt_plus='아래')
+        self.assertEqual(xyz_pose(station)[:2], (106, 22))
+        p.home()
+        p.rx.move_xyz.assert_called_once_with(p.token, 106, 18)
+        p.on_rx(ssh_xyz_receipt(p.token, 106, 18))
+        self.assertEqual(p.pose_method, 'baseline')
+        self.assertIsNone(p.phase)
+        p.save_rx_zero(reset=True)
+        self.assertEqual(p.rx_home, (103, 20))
+        self.assertIsNone(p.pose_method)
+        p.app.send.assert_not_called()
+
     def home(self):
         p = self.panel
         p.home()
@@ -201,6 +226,49 @@ class StationaryPointFlow(unittest.TestCase):
         self.assertNotIn('ook_token', source)
         events = [json.loads(line) for line in (run.folder / 'events.jsonl').read_text(encoding='utf-8').splitlines()]
         self.assertFalse(any(e.get('event') == 'angle_verification' for e in events))
+
+    def test_yolo_ssh_records_original_frame_and_verified_writes_without_optical_output(self):
+        p = self.panel
+        p.tx_controls.light_level.return_value = 1
+        p.move_to('yolo', ssh=True)
+        p.inputs.start_yolo.assert_called_once_with(p.station, p.app.current)
+        p.tick()
+        self.assertEqual(p.phase, 'yolo_ssh', p.status.get())
+        p.rx.move_xyz.assert_called_once_with(p.token, 108, 21)
+        self.assertIsNone(p.pose_method)
+        receipt = ssh_xyz_receipt(p.token, 108, 21)
+        p.on_rx(receipt)
+        self.assertEqual((p.pose_method, p.last_servo_pose), ('yolo', (108, 21)))
+        p.app.ook.check_ready.assert_not_called()
+        p.app.send.assert_not_called()
+        p.rx.arm_angle.assert_not_called()
+        self.begin_voltage(1)
+        self.voltage_receipt()
+        self.gpio('-after', 1, 80)
+        row = p.run.results[-1]
+        self.assertEqual((row['method'], row['pose_transport']), ('yolo', 'ssh'))
+        trial = p.run.folder / row['trial_id']
+        self.assertEqual((trial / 'frame.jpg').read_bytes(), b'PV snapshot')
+        source = json.loads((trial / 'manifest.json').read_text(encoding='utf-8'))['settings']['pose_source']
+        self.assertEqual(source['servo_writes'], receipt['servo_writes'])
+        self.assertEqual(source['tx_view'], p.station_view)
+
+    def test_yolo_ssh_rejects_tx_change_before_send_or_confirmation(self):
+        p = self.panel
+        p.move_to('yolo', ssh=True)
+        p.event(dict(event='servo', operation='move'))
+        p.tick()
+        p.inputs.cancel_yolo.assert_called_once()
+        p.rx.move_xyz.assert_not_called()
+        p.move_to('yolo', ssh=True)
+        p.tick()
+        token = p.token
+        p.app.current[1]['servo_at_capture_start']['commanded']['command_id'] = 'changed'
+        p.on_rx(ssh_xyz_receipt(token, 108, 21))
+        self.assertIsNone(p.phase)
+        self.assertIsNone(p.pose_method)
+        self.assertIsNone(p.last_servo_pose)
+        p.app.send.assert_not_called()
 
     def test_direct_xyz_never_confirms_partial_mismatched_or_timed_out_writes(self):
         p = self.panel

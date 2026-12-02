@@ -13,18 +13,17 @@ from common.angle_demo import (ANGLE_BIT_PERIODS, BIT_MS, DECODE_SAMPLE_MS, HOME
 from common.ook_experiment import TRAILING_ZEROS
 from Rx.ina219_ook_stream import SAMPLE_CONFIG
 from Tx.Controller.angle_waveform import AngleWaveform, WaveformReview
-from Tx.Controller.demo_ssh import DemoSsh, optical_servo_writes
+from Tx.Controller.demo_ssh import DemoSsh, optical_servo_writes, verified_servo_writes
 from Tx.Controller.pi_ook_rx import DEFAULT_RX_TARGET
 
 
-# Each step is relative to the last acknowledged pose. None requests the calibrated home.
-SERVO_CHECK_STEPS = (None, (5, 0), None, (0, 5), None)
 CHECK_DWELL_S = 1.0
 RATE_LABELS = {ms: f'{1000/ms:.2f}'.rstrip('0').rstrip('.') + f' bit/s  ({ms} ms/bit)'
                for ms in ANGLE_BIT_PERIODS}
 
 
 class AngleDemoPanel(ttk.Frame):
+    rx_home = (HOME_PAN, HOME_TILT)
     wave = wave_review = draining_rx = None
     continuous_token = continuous_receipt = None
 
@@ -55,7 +54,7 @@ class AngleDemoPanel(ttk.Frame):
         ttk.Button(row, text='Rx 0°, 0° (SSH)', command=self.home).pack(side='left', padx=4)
         self.diagnostic_toggle = ttk.Button(row, text='서보·OOK 점검 열기', command=self.toggle_diagnostics)
         self.diagnostic_toggle.pack(side='left', padx=4)
-        readout = ttk.Frame(self)
+        self.readout = readout = ttk.Frame(self)
         readout.pack(anchor='w')
         ttk.Label(readout, text='Rx 마지막 확인 명령각').pack(side='left', padx=3)
         ttk.Label(readout, textvariable=self.applied, font='TkHeadingFont').pack(side='left', padx=6)
@@ -90,20 +89,31 @@ class AngleDemoPanel(ttk.Frame):
                        command=lambda p=dp, t=dt: self.jog(p, t)).pack(side='left', padx=2)
         row = ttk.Frame(self)
         row.pack(anchor='w', pady=4)
-        for label, variable, low, high in [('상대 Pan', self.pan, -HOME_PAN, MAX_PAN-HOME_PAN),
-                                           ('상대 Tilt', self.tilt, -HOME_TILT, MAX_TILT-HOME_TILT)]:
-            ttk.Label(row, text=f'{label} ({low}° ~ +{high}°)').pack(side='left', padx=4)
-            ttk.Spinbox(row, from_=low, to=high, increment=1, width=6,
-                        textvariable=variable).pack(side='left')
+        self.relative_inputs = []
+        for name, variable, maximum in [('Pan', self.pan, MAX_PAN), ('Tilt', self.tilt, MAX_TILT)]:
+            label = ttk.Label(row)
+            label.pack(side='left', padx=4)
+            box = ttk.Spinbox(row, increment=1, width=6, textvariable=variable)
+            box.pack(side='left')
+            self.relative_inputs.append((name, maximum, label, box))
         ttk.Button(row, text='전송 (OOK)', command=self.transmit).pack(side='left', padx=6)
         ttk.Button(row, text='광송신만 (8 ms)', command=lambda: self.transmit(tx_only=True)).pack(side='left')
         ttk.Button(row, text='송신 중지', command=lambda: self.stop('사용자 중지')).pack(side='left', padx=3)
         ttk.Button(row, text='Tx 카메라 다시 준비', command=self.retry_preview).pack(side='left', padx=3)
-        ttk.Label(self.diagnostics, text=f'입력 (0°, 0°) = 발판 중앙 · 셀 수직 '
-                             f'(서보 Pan {HOME_PAN}°, Tilt {HOME_TILT}°)').pack(anchor='w')
+        self.home_text = tk.StringVar(self)
+        ttk.Label(readout, textvariable=self.home_text).pack(side='left', padx=3)
+        self.refresh_home()
         ttk.Label(self, textvariable=self.status).pack(anchor='w')
         ttk.Label(self, textvariable=self.verification).pack(anchor='w')
         ttk.Label(self, textvariable=self.off_status).pack(anchor='w')
+
+    def refresh_home(self):
+        for zero, (axis, maximum, label, box) in zip(self.rx_home, self.relative_inputs):
+            label.configure(text=f'상대 {axis} ({-zero}° ~ +{maximum-zero}°)')
+            box.configure(from_=-zero, to=maximum-zero)
+        self.home_text.set(f'Rx 영점 ({self.rx_home[0]}°, {self.rx_home[1]}°)')
+        if self.last_servo_pose is not None:
+            self.display_pose(*self.last_servo_pose)
 
     def toggle_diagnostics(self):
         if self.diagnostics.winfo_manager():
@@ -200,7 +210,9 @@ class AngleDemoPanel(ttk.Frame):
         self.deadline = time.monotonic() + 5
 
     def check_both(self):
-        self.start_servo_check(SERVO_CHECK_STEPS)
+        pan, tilt = self.rx_home
+        self.start_servo_check((None, (5 if pan+5 <= MAX_PAN else -5, 0), None,
+                                (0, 5 if tilt+5 <= MAX_TILT else -5), None))
 
     def jog(self, pan, tilt):
         step = self.jog_size.get()
@@ -222,9 +234,9 @@ class AngleDemoPanel(ttk.Frame):
     def next_check_step(self):
         delta = self.check_steps.pop(0)
         if delta is None:
-            self.check_goal = (HOME_PAN, HOME_TILT)
+            self.check_goal = self.rx_home
             self.begin('check_home')
-            self.rx.send('home', self.token)
+            self.request_home()
         else:
             pan, tilt = self.last_servo_pose
             self.check_goal = (pan + delta[0], tilt + delta[1])
@@ -264,7 +276,7 @@ class AngleDemoPanel(ttk.Frame):
             if self.off_token:
                 raise ValueError('이전 송신 OFF 미확인 · 송신 중지를 눌러 OFF를 다시 확인하세요.')
             try:
-                pan, tilt = HOME_PAN + int(self.pan.get()), HOME_TILT + int(self.tilt.get())
+                pan, tilt = self.rx_home[0] + int(self.pan.get()), self.rx_home[1] + int(self.tilt.get())
             except ValueError as exc:
                 raise ValueError('Pan과 Tilt는 1° 단위 정수로 입력하세요.') from exc
             if not (0 <= pan <= MAX_PAN and 0 <= tilt <= MAX_TILT):
@@ -315,6 +327,12 @@ class AngleDemoPanel(ttk.Frame):
             else:
                 self.status.set(str(exc))
 
+    def request_home(self):
+        if self.rx_home == (HOME_PAN, HOME_TILT):
+            self.rx.send('home', self.token)
+        else:
+            self.rx.move_xyz(self.token, *self.rx_home)
+
     def home(self):
         if self.phase == 'home':
             return
@@ -323,8 +341,8 @@ class AngleDemoPanel(ttk.Frame):
             if self.optical:
                 self.stop('원위치 요청으로 광송신 중지')
             self.begin('home')
-            self.rx.send('home', self.token)
-            self.record(dict(event='home_requested', token=self.token))
+            self.request_home()
+            self.record(dict(event='home_requested', token=self.token, home=self.rx_home))
             self.status.set('SSH로 Rx 원위치 명령 확인 중…')
         except (ValueError, OSError) as exc:
             self.stop(str(exc))
@@ -409,8 +427,11 @@ class AngleDemoPanel(ttk.Frame):
 
     def applied_pose(self, pan, tilt):
         self.last_servo_pose = (pan, tilt)
-        self.applied.set(f'Pan {pan}°    Tilt {tilt}°     (원위치 대비 Pan {pan-HOME_PAN:+d}°, '
-                         f'Tilt {tilt-HOME_TILT:+d}°)')
+        self.display_pose(pan, tilt)
+
+    def display_pose(self, pan, tilt):
+        self.applied.set(f'Pan {pan}°    Tilt {tilt}°     (원위치 대비 Pan {pan-self.rx_home[0]:+d}°, '
+                         f'Tilt {tilt-self.rx_home[1]:+d}°)')
 
     def clear_servo_pose(self, reason):
         self.last_servo_pose = None
@@ -474,6 +495,16 @@ class AngleDemoPanel(ttk.Frame):
             return
         if not self.token or event.get('token') != self.token:
             return
+        if self.phase in ('home','check_home') and self.rx_home != (HOME_PAN, HOME_TILT):
+            if kind == 'xyz_applied':
+                if (time.monotonic() > self.deadline or
+                        verified_servo_writes(event, 'xyz_applied') != self.rx_home):
+                    self.stop('Rx 영점 서보 쓰기 응답 불일치 또는 시간 초과')
+                    return
+                kind = 'home'
+            elif kind == 'home':
+                self.stop('저장한 Rx 영점과 다른 원위치 응답')
+                return
         if kind == 'timeout' and self.optical:
             self.stop(self.verification_timeout())
         elif kind in ('error', 'timeout', 'cancelled'):
@@ -500,10 +531,10 @@ class AngleDemoPanel(ttk.Frame):
                 self.phase = None
                 self.status.set('SSH 점검 완료 · Pan과 Tilt의 서보 명령을 확인했습니다.')
         elif kind == 'home' and self.phase == 'home':
-            if (event.get('pan'), event.get('tilt')) != (HOME_PAN, HOME_TILT):
+            if (event.get('pan'), event.get('tilt')) != self.rx_home:
                 self.stop('Rx 원위치 응답 각도 불일치')
                 return
-            self.applied_pose(HOME_PAN, HOME_TILT)
+            self.applied_pose(*self.rx_home)
             self.pan.set('0')
             self.tilt.set('0')
             self.phase = self.token = None

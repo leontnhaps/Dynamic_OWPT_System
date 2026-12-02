@@ -6,6 +6,7 @@ from tkinter import ttk
 
 from common.servo import limits_from, move_from
 from common.tx_setup import TX_OPERATING_LIMITS
+from Tx.Controller.bench_pose import frame_pose, number
 
 
 class StationTxControls(ttk.LabelFrame):
@@ -42,6 +43,12 @@ class StationTxControls(ttk.LabelFrame):
         ttk.Button(camera, text='IR Camera OFF (주간)', command=lambda: self.camera_ir(0)).pack(side='left', padx=2)
         ttk.Label(camera, textvariable=self.ir_state).pack(side='left', padx=5)
         ttk.Label(camera, textvariable=self.notice).pack(side='left', padx=5)
+        reference = ttk.Frame(self)
+        reference.pack(anchor='w')
+        ttk.Button(reference, text='현재 Tx를 0°, 0°로', command=self.set_zero).pack(side='left')
+        ttk.Button(reference, text='Tx 영점 초기화', command=lambda: self.set_zero(reset=True)).pack(side='left', padx=2)
+        self.angles = tk.StringVar(self)
+        ttk.Label(reference, textvariable=self.angles).pack(side='left', padx=5)
 
     @property
     def busy(self):
@@ -105,6 +112,41 @@ class StationTxControls(ttk.LabelFrame):
         if (pose.get('command_id'), pose.get('pan'), pose.get('tilt')) != (token, pan, tilt):
             raise ValueError('Tx가 새 명령각에서 촬영한 영상을 기다리세요.')
         self.frame_target = None
+
+    def reference(self):
+        fields = self.panel.inputs.fields
+        return number(fields['tx_p0'].get(), 'Tx 기준 Pan'), number(fields['tx_t0'].get(), 'Tx 기준 Tilt')
+
+    def current_angles(self):
+        self._real_tx()
+        frame = self.app.current
+        self.check_frame(frame)
+        return frame_pose(frame)[2:]
+
+    def set_zero(self, reset=False):
+        try:
+            self.panel.ready_tx_motion()
+            if self.busy or self.app.servo.pending:
+                raise ValueError('Tx 조작 응답을 기다리세요.')
+            pan, tilt = (0, 0) if reset else self.current_angles()
+            self.panel.save_tx_zero(pan, tilt)
+            self.notice.set(f'Tx 영점 저장 · 서보 ({pan:g}°, {tilt:g}°) · YOLO 방향 계산에 반영')
+        except (ValueError, OSError) as exc:
+            self.notice.set(str(exc))
+
+    def show_angles(self):
+        try:
+            p0, t0 = self.reference()
+            text = f'Tx 영점 ({p0:g}°, {t0:g}°)'
+            try:
+                pan, tilt = self.current_angles()
+                text += f'   명령 ({pan:g}°, {tilt:g}°)   상대 ({pan-p0:+g}°, {tilt-t0:+g}°)'
+            except ValueError:
+                text += '   현재 Tx 명령각 미확인'
+        except ValueError as exc:
+            text = str(exc)
+        if self.angles.get() != text:
+            self.angles.set(text)
 
     def _light(self, level):
         self.light = level
@@ -185,7 +227,8 @@ class StationTxControls(ttk.LabelFrame):
             if self.busy or self.owns_output or (axis is not None and
                     (axis not in ('pan', 'tilt') or delta not in (-1, 1) or self.step.get() not in (1, 5))):
                 raise ValueError('Tx 수동 조절 설정과 이전 요청의 응답을 확인하세요.')
-            self.motion = dict(axis=axis, step=delta * self.step.get())
+            self.motion = dict(axis=axis, step=delta * self.step.get(),
+                               zero=self.reference() if axis is None else None)
             # Fetch live GPIO/servo state before every jog. The previous video frame
             # can still contain the pose from *before* the last serial write.
             self._motion_request('hardware_status')
@@ -234,8 +277,10 @@ class StationTxControls(ttk.LabelFrame):
         if not isinstance(limits, dict):
             raise ValueError('Tx 서보 운용 범위를 확인할 수 없습니다.')
         limits = limits_from(limits)
-        pose = dict(pan=0, tilt=0, speed=100, acc=1)
-        if m['axis'] is not None:
+        pose = dict(speed=100, acc=1)
+        if m['axis'] is None:
+            pose['pan'], pose['tilt'] = m['zero']
+        else:
             previous = event.get('commanded') or {}
             if not previous.get('command_id') or any(type(previous.get(k)) not in (int, float) for k in ('pan', 'tilt')):
                 raise ValueError('Tx 직전 명령각이 없습니다. 먼저 Tx 0°, 0°를 누르세요.')
@@ -260,6 +305,11 @@ class StationTxControls(ttk.LabelFrame):
             self._show_ir(None)
             self._light(None)
             return
+        if (kind == 'servo' and event.get('operation') == 'move' and event.get('state') == 'serial_written'
+                and not self.motion and token):
+            # A different tab may have moved Tx more recently than the displayed frame.
+            sent = event.get('commanded') or {}
+            self.frame_target = (token, sent.get('pan'), sent.get('tilt'))
         if self.ir_request and token == self.ir_request[0]:
             _, expected = self.ir_request
             self.ir_request = None
@@ -318,6 +368,7 @@ class StationTxControls(ttk.LabelFrame):
                 self.notice.set(str(exc))
 
     def tick(self):
+        self.show_angles()
         now = time.monotonic()
         if self.ir_request:
             pending = self.app.ook.pending

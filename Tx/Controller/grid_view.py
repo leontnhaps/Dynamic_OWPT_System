@@ -13,7 +13,7 @@ class GridView(ttk.Frame):
         super().__init__(parent, padding=6)
         self.app = app
         demo = app.angle_demo
-        defaults = dict(dataset='orbit01', point='1', step_deg='5',
+        defaults = dict(dataset='orbit01', point='1', step_deg='10',
                         period_s=f'{PRIMARY_CONTROL_PERIOD_S:.3f}', settle_s='0.5',
                         off_s='10', on_s='1', pan_min='0', pan_max='0', tilt_min='0', tilt_max='0')
         self.fields = {key: tk.StringVar(self, value=value) for key, value in defaults.items()}
