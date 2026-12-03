@@ -209,7 +209,7 @@ class GridPanel(GridView):
             return
 
         writer = self.writer
-        off_photos = spec.voltage_mode == 'center_quarter'
+        off_photos = not spec.image_laser_on
         for i, (pan, tilt) in enumerate(spec.poses()):
             label = f'지점 {spec.point} · {i+1}/{spec.cell_count} · Tx ({pan}°, {tilt}°)'
             self.status.set(label + ' · OFF 이동 및 안정화')

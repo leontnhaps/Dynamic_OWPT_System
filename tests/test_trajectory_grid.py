@@ -79,8 +79,21 @@ class TrajectoryGridTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             replace(spec, voltage_mode='unknown')
 
-    def test_sparse_cells_preserve_off_photos_and_only_measured_voltage(self):
-        spec = replace(self.spec, voltage_mode='center_quarter')
+    def test_center_third_inclusive_geometry(self):
+        for grid, bounds, count in (
+                ((0, 19, -10, 9), (6, 12, -4, 2), 49),
+                ((22, 46, -5, 14), (30, 37, 1, 7), 56),
+                ((-2, -2, 0, 1), (-2, -2, 0, 0), 1)):
+            with self.subTest(grid=grid):
+                p0, p1, t0, t1 = grid
+                spec = replace(self.spec, voltage_mode='center_third', pan_min=p0, pan_max=p1,
+                               tilt_min=t0, tilt_max=t1)
+                self.assertEqual(spec.voltage_bounds, bounds)
+                self.assertEqual(spec.voltage_cell_count, count)
+                self.assertEqual(sum(spec.measures_voltage(*pose) for pose in spec.poses()), count)
+
+    def test_legacy_quarter_cells_preserve_off_photos_and_only_measured_voltage(self):
+        spec = replace(self.spec, voltage_mode='center_quarter', pan_min=-2, pan_max=2)
         run = PointWriter(self.root, spec, {})
         run.baseline({'mean_v': 2.0}, [(1, 2.0)])
         off_image = {'laser_gpio_level': 0}
@@ -96,11 +109,12 @@ class TrajectoryGridTest(unittest.TestCase):
             else:
                 run.add_photo(pan, tilt, b'outer photo', off_image)
         run.finish()
-        self.assertEqual((run.saved, run.measured), (6, 1))
+        self.assertEqual((run.saved, run.measured), (10, 1))
         self.assertEqual(read_point_peak(self.root, 1), VoltagePeak(0, 0, 1.5, -.5))
         with (run.path / 'summary.csv').open() as f:
             rows = list(csv.DictReader(f))
-        self.assertEqual(sum(row['on_v'] == '' and row['net_v'] == '' for row in rows), 5)
+        self.assertEqual(sum(row['on_v'] == '' and row['net_v'] == '' for row in rows), 9)
+        self.assertTrue(replace(spec, voltage_mode='center_third').measures_voltage(-1, 0))
         outer = lookup_next(self.root, 72, -1, 0)
         self.assertEqual(outer['status'], 'photo_only')
         self.assertIs(outer['voltage_measured'], False)
@@ -118,7 +132,7 @@ class TrajectoryGridTest(unittest.TestCase):
         saved.pop('voltage_measured')
         path.write_text(json.dumps(saved), encoding='utf-8')
         self.assertEqual(lookup_next(self.root, 72, -1, 0)['status'], 'missing_cell')
-        self.assertEqual(lookup_next(self.root, 72, -2, 0)['status'], 'out_of_view')
+        self.assertEqual(lookup_next(self.root, 72, -3, 0)['status'], 'out_of_view')
 
     def test_legacy_full_manifest_metadata_and_summary(self):
         spec = replace(self.spec, pan_max=-1, tilt_max=0)

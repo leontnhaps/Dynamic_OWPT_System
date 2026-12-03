@@ -8,6 +8,9 @@ from pathlib import Path
 from tempfile import mkdtemp
 
 
+CENTRAL_DIVISORS = {'center_third': 3, 'center_quarter': 4}
+
+
 @dataclass(frozen=True)
 class GridSpec:
     point: int
@@ -31,7 +34,7 @@ class GridSpec:
         for low, high in ((self.pan_min, self.pan_max), (self.tilt_min, self.tilt_max)):
             if type(low) is not int or type(high) is not int or low > high:
                 raise ValueError("각도 범위는 최솟값 ≤ 최댓값인 정수로 입력하세요.")
-        if self.voltage_mode not in ('full', 'center_quarter'):
+        if self.voltage_mode != 'full' and self.voltage_mode not in CENTRAL_DIVISORS:
             raise ValueError("알 수 없는 전압 측정 구역입니다.")
 
     @property
@@ -50,13 +53,19 @@ class GridSpec:
         return self.pan_min <= pan <= self.pan_max and self.tilt_min <= tilt <= self.tilt_max
 
     @property
+    def image_laser_on(self):
+        return self.voltage_mode == 'full'
+
+    @property
     def voltage_bounds(self):
         if self.voltage_mode == 'full':
             return self.pan_min, self.pan_max, self.tilt_min, self.tilt_max
 
+        divisor = CENTRAL_DIVISORS[self.voltage_mode]
+
         def center(low, high):
             size = high - low + 1
-            count = max(1, (size + 2) // 4)
+            count = max(1, (size + divisor // 2) // divisor)
             start = low + (size - count) // 2
             return start, start + count - 1
 
@@ -187,7 +196,7 @@ class PointWriter:
         measured = stats is not None
         if measured != self.spec.measures_voltage(pan, tilt):
             raise ValueError("해당 각도의 전압 측정 설정과 저장하려는 자료가 다릅니다.")
-        image_on = self.spec.voltage_mode == 'full'
+        image_on = self.spec.image_laser_on
         frame_light = meta.get('laser_gpio_level')
         if (not image_on or frame_light is not None) and frame_light != int(image_on):
             raise ValueError("사진의 레이저 상태가 해당 수집 모드와 다릅니다.")

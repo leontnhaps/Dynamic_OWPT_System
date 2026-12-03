@@ -172,7 +172,7 @@ class GridPanelFlow(GridPanelFixture):
 
 
 class CentralVoltageGridFlow(GridPanelFixture):
-    voltage_mode = 'center_quarter'
+    voltage_mode = 'center_third'
     pan_max = 4
 
     def capture_off(self):
@@ -192,31 +192,31 @@ class CentralVoltageGridFlow(GridPanelFixture):
         p.tick()
         p.tick()
 
-    def test_all_five_photos_are_off_and_only_central_pan_is_measured(self):
+    def test_all_five_photos_are_off_and_only_central_third_is_measured(self):
         p = self.panel
         self.measure(250)  # First pose supplies the shared baseline and its OFF photograph.
         for pan in range(1, 5):
             self.reply('move')
             self.assertEqual(self.pose['pan'], pan)
             self.capture_off()
-            if pan == 2:
+            if pan in (1, 2):
                 self.reply('laser', 1)
-                self.measure(750)
+                self.measure(500 if pan == 1 else 750)
                 self.reply('laser', 0)
-                self.assertIn('1/1개 측정', p.peak_text.get())
+                self.assertIn(f'{pan}/2개 측정', p.peak_text.get())
         self.assertIsNone(p.task, p.status.get())
         self.assertFalse(self.commands)
-        self.assertEqual(self.revision, 3, 'Only initial OFF plus one ON/OFF pair expected')
+        self.assertEqual(self.revision, 5, 'One initial OFF and two central ON/OFF pairs expected')
         calls = [c.args[0] for c in p.demo.rx.send.call_args_list]
-        self.assertEqual(calls.count(f'raw {VOLTAGE_SAMPLE_MS}'), 2)
-        self.assertIn('사진 5장 · ON 전압 1개', p.status.get())
+        self.assertEqual(calls.count(f'raw {VOLTAGE_SAMPLE_MS}'), 3)
+        self.assertIn('사진 5장 · ON 전압 2개', p.status.get())
         self.assertIn('최대 ON 평균 3.000 V · Tx Pan 2° / Tilt 0°', p.peak_text.get())
         for pan in range(5):
             cell = lookup_next(p.dataset(), 72, pan, 0)
-            self.assertEqual(cell['status'], 'ok' if pan == 2 else 'photo_only')
+            self.assertEqual(cell['status'], 'ok' if pan in (1, 2) else 'photo_only')
             self.assertEqual(Path(cell['image']).read_bytes(), self.off_jpeg)
             self.assertEqual(cell['frame']['laser_gpio_level'], 0)
-            self.assertEqual(cell['net_v'], 2 if pan == 2 else None)
+            self.assertEqual(cell['net_v'], {1: 1, 2: 2}.get(pan))
 
     def test_stop_waiting_for_off_image_preserves_incomplete_point(self):
         p = self.panel

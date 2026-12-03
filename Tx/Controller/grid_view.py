@@ -13,7 +13,7 @@ class GridView(ttk.Frame):
         super().__init__(parent, padding=6)
         self.app = app
         demo = app.angle_demo
-        defaults = dict(dataset='orbit01', point='1', step_deg='10', voltage_mode='center_quarter',
+        defaults = dict(dataset='orbit01', point='1', step_deg='10', voltage_mode='center_third',
                         period_s=f'{PRIMARY_CONTROL_PERIOD_S:.3f}', settle_s='0.5',
                         off_s='10', on_s='1', pan_min='0', pan_max='0', tilt_min='0', tilt_max='0')
         self.fields = {key: tk.StringVar(self, value=value) for key, value in defaults.items()}
@@ -74,7 +74,7 @@ class GridView(ttk.Frame):
 
         sampling = row()
         ttk.Label(sampling, text='전압 측정 구역').pack(side='left', padx=(6, 3))
-        for label, value in (('중앙 (축별 약 1/4)', 'center_quarter'), ('전체', 'full')):
+        for label, value in (('중앙 (축별 약 1/3)', 'center_third'), ('전체', 'full')):
             option = ttk.Radiobutton(sampling, text=label, value=value, variable=self.fields['voltage_mode'])
             option.pack(side='left', padx=2)
             self._editable.append(option)
@@ -143,7 +143,7 @@ class GridView(ttk.Frame):
             measured = spec.voltage_cell_count
             seconds = math.ceil(off + spec.cell_count * settle + measured * (on + settle))
             p0, p1, t0, t1 = spec.voltage_bounds
-            image_light = 'OFF' if spec.voltage_mode == 'center_quarter' else 'ON'
+            image_light = 'ON' if spec.image_laser_on else 'OFF'
             self.coverage.set(f'전압 측정 Pan {p0}~{p1}° / Tilt {t0}~{t1}°'
                               f' ({p1 - p0 + 1}×{t1 - t0 + 1}) · 사진은 모두 레이저 {image_light}에서 촬영')
             self.plan.set(f'{spec.point}/{spec.point_count} 지점 · 위상 {spec.phase_deg:g}° · '
