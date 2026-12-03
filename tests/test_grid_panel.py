@@ -20,6 +20,7 @@ from Tx.Controller.grid_panel import GridPanel
 class GridPanelFixture(unittest.TestCase):
     voltage_mode = 'full'
     pan_max = 1
+    tilt_max = 0
 
     def setUp(self):
         # On Windows the real monotonic clock may give adjacent simulated frames the same timestamp.
@@ -34,7 +35,8 @@ class GridPanelFixture(unittest.TestCase):
         p.demo = Mock(owns_output=False, rx=Mock(port='rx'), target=Value('rx'), last_servo_pose=(103, 20))
         p.demo.tx_controls.light_level.return_value = 0
         p.fields = {k: Value(str(v)) for k, v in dict(
-            point=1, step_deg=5, period_s=.72, pan_min=0, pan_max=self.pan_max, tilt_min=0, tilt_max=0,
+            point=1, step_deg=5, period_s=.72, pan_min=0, pan_max=self.pan_max,
+            tilt_min=0, tilt_max=self.tilt_max,
             voltage_mode=self.voltage_mode,
             dataset='test', settle_s=0, off_s=.1, on_s=.1).items()}
         p.live, p.status, p.peak_text = Value(), Value(), Value()
@@ -169,6 +171,38 @@ class GridPanelFlow(GridPanelFixture):
         p.show_saved_peak()
         self.assertEqual(p.peak_text.get(), '')
         self.assertIn('완료된 수집 기록이 없습니다', p.status.get())
+
+
+class ShiftedTiltGridFlow(GridPanelFixture):
+    voltage_mode = 'center_third'
+    pan_max = 0
+    tilt_max = 8
+
+    def test_displayed_and_recorded_voltage_rows_match_shifted_tilt(self):
+        p = self.panel
+        p.plan, p.coverage = Value(), Value()
+        p._show_plan()
+        self.assertIn('Tilt 1~3°', p.coverage.get())
+        self.measure(250)
+        for tilt in range(1, 9):
+            self.reply('move')
+            self.assertEqual(self.pose['tilt'], tilt)
+            self.frame(self.pose)
+            p.tick()
+            p.tick()
+            if 1 <= tilt <= 3:
+                self.reply('laser', 1)
+                self.measure(500)
+                self.reply('laser', 0)
+        self.assertIsNone(p.task, p.status.get())
+        point = p.dataset() / 'point_0001'
+        manifest = json.loads((point / 'manifest.json').read_text(encoding='utf-8'))
+        self.assertEqual(manifest['spec']['voltage_tilt_offset_deg'], -2)
+        self.assertEqual(manifest['voltage_cell_count'], 3)
+        for tilt in range(9):
+            observed = lookup_next(p.dataset(), 72, 0, tilt)
+            self.assertEqual(observed['status'], 'ok' if 1 <= tilt <= 3 else 'photo_only')
+            self.assertEqual(Path(observed['image']).read_bytes(), self.off_jpeg)
 
 
 class CentralVoltageGridFlow(GridPanelFixture):

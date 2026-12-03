@@ -22,6 +22,7 @@ class GridSpec:
     tilt_min: int
     tilt_max: int
     voltage_mode: str = 'full'  # Older manifests measured the entire grid.
+    voltage_tilt_offset_deg: int = 0  # Older central regions had no offset.
 
     def __post_init__(self):
         if not 0 < self.step_deg <= 360 or not math.isfinite(360 / self.step_deg):
@@ -37,6 +38,8 @@ class GridSpec:
                 raise ValueError("각도 범위는 최솟값 ≤ 최댓값인 정수로 입력하세요.")
         if self.voltage_mode != 'full' and self.voltage_mode not in CENTRAL_DIVISORS:
             raise ValueError("알 수 없는 전압 측정 구역입니다.")
+        if type(self.voltage_tilt_offset_deg) is not int:
+            raise ValueError("전압 측정 구역의 Tilt 이동량은 정수여야 합니다.")
 
     @property
     def point_count(self):
@@ -64,13 +67,15 @@ class GridSpec:
 
         divisor = CENTRAL_DIVISORS[self.voltage_mode]
 
-        def center(low, high):
+        def center(low, high, offset=0):
             size = high - low + 1
             count = max(1, (size + divisor // 2) // divisor)
-            start = low + (size - count) // 2
+            start = low + (size - count) // 2 + offset
+            start = max(low, min(start, high - count + 1))
             return start, start + count - 1
 
-        return (*center(self.pan_min, self.pan_max), *center(self.tilt_min, self.tilt_max))
+        return (*center(self.pan_min, self.pan_max),
+                *center(self.tilt_min, self.tilt_max, self.voltage_tilt_offset_deg))
 
     @property
     def voltage_cell_count(self):

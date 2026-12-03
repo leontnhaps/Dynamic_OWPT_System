@@ -150,6 +150,15 @@ class TrajectoryGridTest(unittest.TestCase):
         self.assertEqual(lookup_next(self.root, 72, -1, 0)['status'], 'missing_cell')
         self.assertEqual(lookup_next(self.root, 72, -3, 0)['status'], 'out_of_view')
 
+    def test_downward_shift_keeps_width_at_lower_tilt_edge(self):
+        settings = dict(point=1, step_deg=10, period_s=.72, pan_min=0, pan_max=19,
+                        tilt_min=10, tilt_max=14, voltage_mode='center_third')
+        previous = GridSpec(**settings)
+        shifted = GridSpec(**settings, voltage_tilt_offset_deg=-2)
+        self.assertEqual(previous.voltage_bounds, (6, 12, 11, 12))
+        self.assertEqual(shifted.voltage_bounds, (6, 12, 10, 11))
+        self.assertEqual(shifted.voltage_cell_count, previous.voltage_cell_count)
+
     def test_flat_and_legacy_points_in_the_same_dataset(self):
         # Build an old point independently of the current writer.
         spec = replace(self.spec, pan_min=33, pan_max=33, tilt_min=-2, tilt_max=-2)
@@ -158,6 +167,7 @@ class TrajectoryGridTest(unittest.TestCase):
         cell.mkdir(parents=True)
         old_spec = asdict(spec)
         old_spec.pop('voltage_mode')
+        old_spec.pop('voltage_tilt_offset_deg')
         (old / 'manifest.json').write_text(json.dumps(dict(spec=old_spec)), encoding='utf-8')
         (cell / 'image.jpg').write_bytes(b'old image')
         (cell / 'metadata.json').write_text(json.dumps(dict(

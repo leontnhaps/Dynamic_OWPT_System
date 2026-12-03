@@ -8,6 +8,9 @@ from common.trajectory_grid import GridSpec
 from common.tx_setup import TX_OPERATING_LIMITS
 
 
+CENTRAL_TILT_OFFSET_DEG = -2
+
+
 class GridView(ttk.Frame):
     def __init__(self, parent, app):
         super().__init__(parent, padding=6)
@@ -74,7 +77,8 @@ class GridView(ttk.Frame):
 
         sampling = row()
         ttk.Label(sampling, text='전압 측정 구역').pack(side='left', padx=(6, 3))
-        for label, value in (('중앙 (축별 약 1/3)', 'center_third'), ('전체', 'full')):
+        central_label = f'중앙 1/3 · Tx Tilt {CENTRAL_TILT_OFFSET_DEG}° 이동'
+        for label, value in ((central_label, 'center_third'), ('전체', 'full')):
             option = ttk.Radiobutton(sampling, text=label, value=value, variable=self.fields['voltage_mode'])
             option.pack(side='left', padx=2)
             self._editable.append(option)
@@ -124,8 +128,10 @@ class GridView(ttk.Frame):
             if not TX_OPERATING_LIMITS[lo] <= angles[lo] <= angles[hi] <= TX_OPERATING_LIMITS[hi]:
                 raise ValueError(f'Tx {axis.title()} 범위는 {TX_OPERATING_LIMITS[lo]}° ~ '
                                  f'{TX_OPERATING_LIMITS[hi]}° 안에서 최소, 최대 순서로 입력하세요.')
-        return GridSpec(point=point, step_deg=step, period_s=period,
-                        voltage_mode=self.fields['voltage_mode'].get(), **angles)
+        mode = self.fields['voltage_mode'].get()
+        return GridSpec(point=point, step_deg=step, period_s=period, voltage_mode=mode,
+                        voltage_tilt_offset_deg=CENTRAL_TILT_OFFSET_DEG if mode == 'center_third' else 0,
+                        **angles)
 
     def _preview_corner(self, pan, tilt):
         try:
