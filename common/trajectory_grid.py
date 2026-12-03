@@ -76,6 +76,34 @@ def _pose_key(pan, tilt):
     return f'pan{pan}_tilt{tilt}'
 
 
+@dataclass(frozen=True)
+class VoltagePeak:
+    pan_deg: int
+    tilt_deg: int
+    on_v: float
+    net_v: float
+
+    @classmethod
+    def from_row(cls, row):
+        on_v, net_v = float(row['on_v']), float(row['net_v'])
+        if not math.isfinite(on_v) or not math.isfinite(net_v):
+            raise ValueError('저장 기록의 전압이 유효하지 않습니다.')
+        return cls(int(row['pan_deg']), int(row['tilt_deg']), on_v, net_v)
+
+
+def read_point_peak(root, point):
+    """Read the first maximum mean ON voltage from a published point, including older datasets."""
+    folder = Path(root) / f'point_{point:04d}'
+    if not folder.is_dir():
+        raise ValueError(f'지점 {point}의 완료된 수집 기록이 없습니다.')
+    with (folder / 'summary.csv').open(encoding='utf-8', newline='') as stream:
+        peaks = map(VoltagePeak.from_row, csv.DictReader(stream))
+        peak = max(peaks, key=lambda item: item.on_v, default=None)
+    if peak is None:
+        raise ValueError(f'지점 {point}에 저장된 전압이 없습니다.')
+    return peak
+
+
 class PointWriter:
     """Publish a point by rename only after all cells were saved. Preserve failed attempts."""
 
@@ -97,6 +125,7 @@ class PointWriter:
         self.path = Path(mkdtemp(prefix=self.target.name + '_partial_', dir=root))
         self.off_v = None
         self.saved = 0
+        self.peak = None
         self.closed = False
         _write_json(self.path / 'manifest.json', dict(spec=asdict(spec), settings=settings,
                     phase_deg=spec.phase_deg, cell_count=spec.cell_count))
@@ -132,6 +161,8 @@ class PointWriter:
                 writer.writeheader()
             writer.writerow(row)
         self.saved += 1
+        if self.peak is None or row['on_v'] > self.peak.on_v:
+            self.peak = VoltagePeak.from_row(row)
         return row['net_v']
 
     def finish(self, error=''):

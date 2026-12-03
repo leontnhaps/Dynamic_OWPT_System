@@ -51,10 +51,21 @@ class AngleDemoPanel(ttk.Frame):
             ttk.Entry(row, textvariable=variable, width=width, show=mask).pack(side='left')
         ttk.Button(row, text='SSH 연결', command=self.connect).pack(side='left', padx=5)
         ttk.Label(row, textvariable=self.rx_status).pack(side='left', padx=4)
-        ttk.Button(row, text='Rx 0°, 0° (SSH)', command=self.home).pack(side='left', padx=4)
         self.diagnostic_toggle = ttk.Button(row, text='서보·OOK 점검 열기', command=self.toggle_diagnostics)
         self.diagnostic_toggle.pack(side='left', padx=4)
-        self.readout = readout = ttk.Frame(self)
+        manual = ttk.LabelFrame(self, text=f'Rx 수동 조절 (SSH) · {RX_VIEWPOINT}', padding=3)
+        manual.pack(anchor='w')
+        self.manual_row = controls = ttk.Frame(manual)
+        controls.pack(anchor='w')
+        ttk.Button(controls, text='저장한 Rx 원점으로 이동', command=self.home).pack(side='left', padx=2)
+        self.jog_size = tk.IntVar(self, value=1)
+        for step in (1, 5):
+            ttk.Radiobutton(controls, text=f'{step}°', variable=self.jog_size, value=step).pack(side='left')
+        for label, dp, dt in (('← 왼쪽 (Pan +)', 1, 0), ('→ 오른쪽 (Pan −)', -1, 0),
+                              ('↑ 위 (Tilt −)', 0, -1), ('↓ 아래 (Tilt +)', 0, 1)):
+            ttk.Button(controls, text=label,
+                       command=lambda p=dp, t=dt: self.jog(p, t)).pack(side='left', padx=2)
+        self.readout = readout = ttk.Frame(manual)
         readout.pack(anchor='w')
         ttk.Label(readout, text='Rx 마지막 확인 명령각').pack(side='left', padx=3)
         ttk.Label(readout, textvariable=self.applied, font='TkHeadingFont').pack(side='left', padx=6)
@@ -80,13 +91,6 @@ class AngleDemoPanel(ttk.Frame):
         check.pack(anchor='w')
         ttk.Button(check, text='두 축 한 번에 확인', command=self.check_both).pack(side='left', padx=3)
         ttk.Button(check, text='점검 중지', command=self.stop_servo_check).pack(side='left', padx=3)
-        self.jog_size = tk.IntVar(value=1)
-        for step in (1, 5):
-            ttk.Radiobutton(check, text=f'{step}°', variable=self.jog_size, value=step).pack(side='left')
-        for axis, dp, dt in (('오른쪽 (Pan −)', -1, 0), ('왼쪽 (Pan +)', 1, 0),
-                             ('위 (Tilt −)', 0, -1), ('아래 (Tilt +)', 0, 1)):
-            ttk.Button(check, text=axis,
-                       command=lambda p=dp, t=dt: self.jog(p, t)).pack(side='left', padx=2)
         row = ttk.Frame(self)
         row.pack(anchor='w', pady=4)
         self.relative_inputs = []
@@ -225,7 +229,7 @@ class AngleDemoPanel(ttk.Frame):
         try:
             self.ready_rx()
             if steps[0] is not None and self.last_servo_pose is None:
-                raise ValueError('먼저 원위치 (SSH) 또는 두 축 한 번에 확인을 누르세요.')
+                raise ValueError('현재 Rx 명령각이 없습니다. 먼저 ‘저장한 Rx 원점으로 이동’을 누르세요.')
             self.check_steps = list(steps)
             self.next_check_step()
         except (ValueError, OSError) as exc:
@@ -454,7 +458,7 @@ class AngleDemoPanel(ttk.Frame):
                 return
         if kind == 'ready':
             self.rx_status.set('Rx SSH 연결됨')
-            self.clear_servo_pose('원위치 또는 두 축 확인을 눌러 시작하세요.')
+            self.clear_servo_pose('‘저장한 Rx 원점으로 이동’을 누른 뒤 방향 버튼으로 수평을 맞추세요.')
             self.verification.set('')
             if 'continuous_active' in event:
                 self.listener_state(event.get('continuous_token') if event['continuous_active'] else None)
@@ -495,6 +499,10 @@ class AngleDemoPanel(ttk.Frame):
             return
         if not self.token or event.get('token') != self.token:
             return
+        if (self.phase in ('home', 'check_home', 'check_jog') and kind in ('home', 'jogged', 'xyz_applied')
+                and time.monotonic() > self.deadline):
+            self.stop('Rx 수동 이동 응답 시간 초과 · 원점으로 이동해서 다시 확인하세요.')
+            return
         if self.phase in ('home','check_home') and self.rx_home != (HOME_PAN, HOME_TILT):
             if kind == 'xyz_applied':
                 if (time.monotonic() > self.deadline or
@@ -529,7 +537,7 @@ class AngleDemoPanel(ttk.Frame):
                 self.check_due = time.monotonic() + CHECK_DWELL_S
             else:
                 self.phase = None
-                self.status.set('SSH 점검 완료 · Pan과 Tilt의 서보 명령을 확인했습니다.')
+                self.status.set('Rx SSH 이동 완료 · 두 축의 명령각을 확인했습니다.')
         elif kind == 'home' and self.phase == 'home':
             if (event.get('pan'), event.get('tilt')) != self.rx_home:
                 self.stop('Rx 원위치 응답 각도 불일치')

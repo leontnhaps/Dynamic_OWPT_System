@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from PIL import Image
 
@@ -18,6 +18,11 @@ from Tx.Controller.grid_panel import GridPanel
 
 class GridPanelFlow(unittest.TestCase):
     def setUp(self):
+        # On Windows the real monotonic clock may give adjacent simulated frames the same timestamp.
+        self.now = 100.
+        clock = patch('Tx.Controller.grid_panel.time', wraps=time)
+        clock.start().monotonic.side_effect = lambda: self.now
+        self.addCleanup(clock.stop)
         work = TemporaryDirectory()
         self.addCleanup(work.cleanup)
         p = self.panel = GridPanel.__new__(GridPanel)
@@ -27,7 +32,7 @@ class GridPanelFlow(unittest.TestCase):
         p.fields = {k: Value(str(v)) for k, v in dict(
             point=1, step_deg=5, period_s=.72, pan_min=0, pan_max=1, tilt_min=0, tilt_max=0,
             dataset='test', settle_s=0, off_s=.1, on_s=.1).items()}
-        p.live, p.status = Value(), Value()
+        p.live, p.status, p.peak_text = Value(), Value(), Value()
         p.lock = Mock()
         p.progress = Mock(__setitem__=Mock())
         self.commands = []
@@ -59,7 +64,8 @@ class GridPanelFlow(unittest.TestCase):
         meta = dict(session='test', simulated=False, requested=TX_CAMERA_SETTINGS,
                     laser_gpio_level=self.level, gpio_revision=self.revision, ir_gpio_level=0,
                     servo_at_capture_start=dict(commanded=pose))
-        self.panel.app.current = self.jpeg, meta, time.monotonic()-age, time.time_ns()
+        self.now += .01
+        self.panel.app.current = self.jpeg, meta, self.now-age, time.time_ns()
 
     def reply(self, action, level=None):
         p = self.panel
@@ -106,12 +112,20 @@ class GridPanelFlow(unittest.TestCase):
         self.measure(250)
         self.reply('laser', 1)
         self.measure(500)
+        self.assertIn('첫 ON 전압 측정 대기', p.peak_text.get())
         self.reply('laser', 0)
+        self.assertIn('1/2개 측정 · 최대 ON 평균 2.000 V · Tx Pan 0° / Tilt 0° · ON−OFF +1.000 V',
+                      p.peak_text.get())
         self.reply('move')
         self.reply('laser', 1)
         self.measure(750)
         self.reply('laser', 0)
         self.assertIsNone(p.task)
+        completed = '지점 1 · 수집 완료 · 최대 ON 평균 3.000 V · Tx Pan 1° / Tilt 0° · ON−OFF +2.000 V'
+        self.assertEqual(p.peak_text.get(), completed)
+        p.peak_text.set('')
+        p.show_saved_peak()
+        self.assertEqual(p.peak_text.get(), completed)
         for pan, gain in ((0, 1), (1, 2)):
             cell = lookup_next(p.dataset(), 72, pan, 0)
             self.assertEqual(cell['status'], 'ok', p.status.get())
@@ -130,4 +144,17 @@ class GridPanelFlow(unittest.TestCase):
         p.tick()
         self.assertIsNone(p.task)
         self.assertFalse(self.commands)
+        self.assertIn('저장된 ON 전압 없음', p.peak_text.get())
         self.assertEqual(lookup_next(p.dataset(), 72, 0, 0)['status'], 'incomplete_point')
+
+    def test_aborted_scan_keeps_peak_among_saved_cells_only(self):
+        p = self.panel
+        self.measure(250)
+        self.reply('laser', 1)
+        self.measure(500)
+        self.reply('laser', 0)
+        p.stop_scan()
+        self.assertIn('중단 전 1개 측정 · 최대 ON 평균 2.000 V · Tx Pan 0° / Tilt 0°', p.peak_text.get())
+        p.show_saved_peak()
+        self.assertEqual(p.peak_text.get(), '')
+        self.assertIn('완료된 수집 기록이 없습니다', p.status.get())

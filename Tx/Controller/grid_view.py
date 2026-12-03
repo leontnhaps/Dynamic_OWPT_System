@@ -19,6 +19,7 @@ class GridView(ttk.Frame):
         self.fields = {key: tk.StringVar(self, value=value) for key, value in defaults.items()}
         self.status = tk.StringVar(self, value='Rx를 고정하고, 미리보기에서 Rx가 보이는 Tx 각도 범위를 지정하세요.')
         self.live = tk.StringVar(self)
+        self.peak_text = tk.StringVar(self)
         self.plan = tk.StringVar(self)
         self._editable = []
 
@@ -82,9 +83,14 @@ class GridView(ttk.Frame):
         self.progress = ttk.Progressbar(action, mode='determinate', length=190)
         self.progress.pack(side='left', padx=6)
         ttk.Label(action, textvariable=self.live).pack(side='left')
+        peak_row = row()
+        button(peak_row, '저장된 지점 최대 전압 보기', self.show_saved_peak)
+        ttk.Label(peak_row, textvariable=self.peak_text).pack(side='left', padx=5)
         ttk.Label(self, textvariable=self.status, wraplength=1100).pack(anchor='w', padx=5)
         for var in self.fields.values():
             var.trace_add('write', self._show_plan)
+        for key in ('dataset', 'point'):
+            self.fields[key].trace_add('write', lambda *_: self.peak_text.set(''))
         self._show_plan()
 
     def lock(self, locked):

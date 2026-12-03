@@ -108,6 +108,44 @@ class StationaryPointFlow(unittest.TestCase):
         p.on_rx(dict(kind='home', token=p.token, pan=HOME_PAN, tilt=HOME_TILT))
         self.assertEqual(p.pose_method, 'baseline')
 
+    def test_manual_level_and_save_zero_with_only_rx_connected(self):
+        p = self.panel
+        p.app.current = None
+        p.app.ook.online = False
+        p.zero_path('rx').parent.mkdir(exist_ok=True)
+        p.jog_size = Value(1)
+        p.relative_inputs, p.home_text = [], Value()
+        self.home()
+        p.jog(-1, 0)
+        token = p.token
+        p.rx.jog.assert_called_once_with(token, -1, 0)
+        p.save_rx_zero()
+        self.assertFalse(p.zero_path('rx').exists())
+        p.on_rx(dict(kind='jogged', token=token, pan=HOME_PAN-1, tilt=HOME_TILT))
+        p.jog_size.set(5)
+        p.jog(0, -1)
+        p.rx.jog.assert_called_with(p.token, 0, -5)
+        pose = (HOME_PAN-1, HOME_TILT-5)
+        p.on_rx(dict(kind='jogged', token=p.token, pan=pose[0], tilt=pose[1]))
+        p.save_rx_zero()
+        self.assertEqual(json.loads(p.zero_path('rx').read_text()), dict(pan=pose[0], tilt=pose[1]))
+        self.assertIn('원위치 대비 Pan +0°, Tilt +0°', p.applied.get())
+        self.assertEqual(p.pose_method, 'baseline')
+        p.home()
+        p.rx.move_xyz.assert_called_once_with(p.token, *pose)
+        p.app.send.assert_not_called()
+
+    def test_late_manual_ack_cannot_be_saved_as_zero(self):
+        p = self.panel
+        p.jog_size = Value(1)
+        self.home()
+        p.jog(1, 0)
+        p.deadline = 0
+        p.on_rx(dict(kind='jogged', token=p.token, pan=HOME_PAN+1, tilt=HOME_TILT))
+        self.assertIsNone(p.last_servo_pose)
+        p.save_rx_zero()
+        self.assertFalse(p.zero_path('rx').exists())
+
     def gpio(self, suffix, level, revision):
         p = self.panel
         p.event(dict(event='hardware', request_id=p.token + suffix, simulated=False,

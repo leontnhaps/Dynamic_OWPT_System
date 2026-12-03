@@ -8,7 +8,7 @@ from uuid import uuid4
 from PIL import Image
 
 from common.servo import move_from
-from common.trajectory_grid import PointWriter
+from common.trajectory_grid import PointWriter, read_point_peak
 from common.tx_setup import TX_CAMERA_SETTINGS, TX_OPERATING_LIMITS
 from Tx.Controller.bench_pose import CAMERA
 from Tx.Controller.grid_view import GridView
@@ -32,6 +32,20 @@ class GridPanel(GridView):
             folder = self.dataset()
             os.startfile(folder if folder.is_dir() else folder.parent)
         except (ValueError, OSError) as exc:
+            self.status.set(str(exc))
+
+    def show_peak(self, point, peak, state):
+        self.peak_text.set(f'지점 {point} · {state} · 최대 ON 평균 {peak.on_v:.3f} V'
+                           f' · Tx Pan {peak.pan_deg}° / Tilt {peak.tilt_deg}°'
+                           f' · ON−OFF {peak.net_v:+.3f} V')
+
+    def show_saved_peak(self):
+        try:
+            point = int(self.fields['point'].get())
+            peak = read_point_peak(self.dataset(), point)
+            self.show_peak(point, peak, '수집 완료')
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            self.peak_text.set('')
             self.status.set(str(exc))
 
     def next_point(self):
@@ -105,6 +119,7 @@ class GridPanel(GridView):
                     ir_gpio_level=self.ir_level, started_unix_ns=time.time_ns()))
                 self.progress.configure(maximum=spec.cell_count, value=0)
                 self.live.set('')
+                self.peak_text.set(f'지점 {spec.point} · 첫 ON 전압 측정 대기')
             self.lock(True)
             self.task = self.collect(spec, corner)
             self.tick()
@@ -186,7 +201,6 @@ class GridPanel(GridView):
             return
 
         writer = self.writer
-        best = None
         for i, (pan, tilt) in enumerate(spec.poses()):
             label = f'지점 {spec.point} · {i+1}/{spec.cell_count} · Tx ({pan}°, {tilt}°)'
             self.status.set(label + ' · OFF 이동 및 안정화')
@@ -207,14 +221,13 @@ class GridPanel(GridView):
                     raise ValueError('촬영 영상의 해상도 또는 형식이 바뀌었습니다.')
                 image.load()
             net = writer.add(pan, tilt, jpeg, meta, stats, samples)
-            if best is None or net > best[0]:
-                best = (net, pan, tilt)
+            self.show_peak(spec.point, writer.peak, f'{writer.saved}/{spec.cell_count}개 측정')
             self.progress['value'] = i+1
             self.live.set(f"OFF {writer.off_v:.3f} V   ON {stats['mean_v']:.3f} V   차이 {net:+.3f} V")
         writer.finish()
         self.writer = None
-        self.status.set(f'{writer.saved}장 저장 완료 · 최대 ON-OFF {best[0]:+.3f} V '
-                        f'@ Tx ({best[1]}°, {best[2]}°) · 레이저 OFF 응답 확인 · {writer.path}')
+        self.show_peak(spec.point, writer.peak, '수집 완료')
+        self.status.set(f'{writer.saved}장 저장 완료 · 레이저 OFF 응답 확인 · {writer.path}')
 
     def event(self, event):
         if not self.task:
@@ -267,6 +280,10 @@ class GridPanel(GridView):
                 reason += f' · Rx 중지 오류 {exc}'
             self.voltage = None
         if self.writer:
+            if self.writer.peak is not None:
+                self.show_peak(self.writer.spec.point, self.writer.peak, f'중단 전 {self.writer.saved}개 측정')
+            else:
+                self.peak_text.set(f'지점 {self.writer.spec.point} · 저장된 ON 전압 없음')
             try:
                 self.writer.finish(reason)
             except OSError as exc:

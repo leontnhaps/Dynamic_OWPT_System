@@ -128,7 +128,8 @@ class DemoSshTests(unittest.TestCase):
                      servo_writes=[['1.0', '1.1', 0, 108, '', 'jogged'], ['1.1', '1.2', 1, 19, '', 'jogged']])
         self.rx._receive(json.dumps(reply))
         self.assertEqual(self.rx.events.get_nowait()['servo_writes'], reply['servo_writes'])
-        for invalid in (dict(tilt=36), dict(pan=True), dict(token='')):
+        for invalid in (dict(tilt=36), dict(pan=True), dict(token=''),
+                        dict(servo_writes=reply['servo_writes'][:1]), dict(pan=107)):
             with self.assertRaises(OSError):
                 self.rx._receive(json.dumps(dict(reply, **invalid)))
 
@@ -170,7 +171,11 @@ class DemoSshTests(unittest.TestCase):
             self.rx._receive(b'{"kind":"applied","token":"1","pan":103,"tilt":20}')
         self.rx._receive(b'{"kind":"ready","angle_payload_bits":14}')
         self.rx._receive(b'{"kind":"error","token":"1","message":"INA219 unavailable"}')
-        self.rx._receive(b'{"kind":"home","token":"2","pan":103,"tilt":20}')
+        home = dict(kind='home', token='2', pan=103, tilt=20, servo_writes=[
+            ['1.0', '1.1', 0, 103, '', 'home'], ['1.1', '1.2', 1, 20, '', 'home']])
+        with self.assertRaises(OSError):
+            self.rx._receive(json.dumps(dict(home, servo_writes=[])))
+        self.rx._receive(json.dumps(home))
         self.assertTrue(self.rx.connected)
         self.assertEqual([self.rx.events.get_nowait()['kind'] for _ in range(3)], ['ready', 'error', 'home'])
         with self.assertRaises(OSError):

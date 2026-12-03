@@ -36,8 +36,9 @@ class PointComparisonPanel(AngleDemoPanel):
         self.inputs = BenchPoseInputs(self, app)
         self.inputs.pack(fill='x', pady=3)
         self.load_zeros()
-        ttk.Button(self.readout, text='현재 Rx를 0°, 0°로', command=self.save_rx_zero).pack(side='left', padx=3)
-        ttk.Button(self.readout, text='Rx 영점 초기화',
+        ttk.Button(self.manual_row, text='현재 자세를 Rx (0°, 0°)로 저장',
+                   command=self.save_rx_zero).pack(side='left', padx=5)
+        ttk.Button(self.readout, text='기본 Rx 영점 복원',
                    command=lambda: self.save_rx_zero(reset=True)).pack(side='left', padx=3)
         self.tx_controls = StationTxControls(self, self)
         self.tx_controls.pack(fill='x')
@@ -131,15 +132,18 @@ class PointComparisonPanel(AngleDemoPanel):
     def save_tx_zero(self, pan, tilt):
         self.set_tx_reference(pan, tilt, save=True)
 
+    def ready_rx_adjustment(self):
+        self.ready_tx_motion()
+        if self.tx_controls.busy or self.wave is not None or self.continuous_token:
+            raise ValueError('현재 동작과 상시 수신을 마친 뒤 Rx 자세를 조절하세요.')
+
     def save_rx_zero(self, reset=False):
         try:
-            self.ready_tx_motion()
-            if self.tx_controls.busy or self.wave is not None or self.continuous_token:
-                raise ValueError('동작과 상시 수신을 마친 뒤 영점을 저장하세요.')
+            self.ready_rx_adjustment()
             if not reset:
                 self.ready_rx()
                 if self.last_servo_pose is None:
-                    raise ValueError('Rx 0°, 0° (SSH)를 누른 뒤 서보 점검에서 원하는 자세를 맞추세요.')
+                    raise ValueError('먼저 ‘저장한 Rx 원점으로 이동’을 누른 뒤 방향 버튼으로 수평을 맞추세요.')
             pose = (HOME_PAN, HOME_TILT) if reset else self.last_servo_pose
             validate_angles(*pose)
             self.store_zero('rx', *pose)
@@ -294,14 +298,21 @@ class PointComparisonPanel(AngleDemoPanel):
     def home(self):
         # Independent SSH operation, including when Tx is disconnected.
         try:
-            if self.phase or self.off_token:
-                raise ValueError('진행 중인 동작을 종료한 후 Rx 원위치로 복귀하세요.')
+            self.ready_rx_adjustment()
             self.ready_rx()
         except ValueError as exc:
             self.status.set(str(exc))
             return
         self.pose_method = self.pose_source = self.pose_frame = None
         super().home()
+
+    def start_servo_check(self, steps):
+        try:
+            self.ready_rx_adjustment()
+        except ValueError as exc:
+            self.status.set(str(exc))
+            return
+        super().start_servo_check(steps)
 
     def move_xyz_ssh(self):
         try:

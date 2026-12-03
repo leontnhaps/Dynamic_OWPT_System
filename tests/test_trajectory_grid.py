@@ -4,7 +4,7 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 
-from common.trajectory_grid import GridSpec, PointWriter, lookup_next
+from common.trajectory_grid import GridSpec, PointWriter, VoltagePeak, lookup_next, read_point_peak
 
 
 class TrajectoryGridTest(unittest.TestCase):
@@ -52,3 +52,16 @@ class TrajectoryGridTest(unittest.TestCase):
         self.assertEqual(lookup_next(self.root, 72, 2, 0)['status'], 'out_of_view')
         Path(observed['image']).unlink()
         self.assertEqual(lookup_next(self.root, 72, -1, 0)['status'], 'missing_cell')
+
+    def test_peak_uses_mean_on_first_equal_maximum_and_only_saved_cells(self):
+        run = PointWriter(self.root, self.spec, {})
+        run.baseline({'mean_v': 2.0}, [(1, 2.0)])
+        self.assertIsNone(run.peak)
+        for (pan, tilt), voltage in zip(self.spec.poses(), [1, 1.75, 1.75, 1.5, 1, .5]):
+            run.add(pan, tilt, b'image', {}, {'mean_v': voltage}, [(2, voltage)])
+        peak = VoltagePeak(0, 0, 1.75, -.25)
+        with self.assertRaises(FileExistsError):
+            run.add(0, 0, b'image', {}, {'mean_v': 9}, [(3, 9)])
+        self.assertEqual(run.peak, peak)
+        run.finish()
+        self.assertEqual(read_point_peak(self.root, 1), peak)

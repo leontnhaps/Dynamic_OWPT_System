@@ -188,7 +188,7 @@ class DemoSsh(PiSshReceiver):
                 raise OSError('Rx 시연 응답의 적용 각도가 잘못되었습니다.')
             if kind == 'home' and (pan, tilt) != (HOME_PAN, HOME_TILT):
                 raise OSError('Rx 원위치 응답의 각도가 일치하지 않습니다.')
-            if kind in ('xyz_applied', 'continuous_applied'):
+            if kind in ('home', 'jogged', 'xyz_applied', 'continuous_applied'):
                 try:
                     written = verified_servo_writes(event, kind)
                 except ValueError as exc:
