@@ -9,6 +9,7 @@ from tempfile import mkdtemp
 
 
 CENTRAL_DIVISORS = {'center_third': 3, 'center_quarter': 4}
+FLAT_IMAGE_LAYOUT = 'flat_images_v1'
 
 
 @dataclass(frozen=True)
@@ -97,17 +98,24 @@ def _read_json(path):
     return json.loads(path.read_text(encoding='utf-8'))
 
 
-def _save_voltage(folder, stats, samples):
+def _save_voltage(path, stats, samples):
     if not samples or not math.isfinite(stats['mean_v']):
         raise ValueError("유효한 전압 표본과 평균이 필요합니다.")
-    with (folder / 'voltage.csv').open('x', newline='', encoding='utf-8') as stream:
+    with path.open('x', newline='', encoding='utf-8') as stream:
         writer = csv.writer(stream)
         writer.writerow(['rx_ns', 'pv_v'])
         writer.writerows(samples)
 
 
-def _pose_key(pan, tilt):
-    return f'pan{pan}_tilt{tilt}'
+def _pose_files(folder, pan, tilt, layout):
+    stem = f'pan{pan}_tilt{tilt}'
+    if layout == FLAT_IMAGE_LAYOUT:
+        records = folder / 'measurements'
+        return folder / f'{stem}.jpg', records / f'{stem}.json', records / f'{stem}.csv'
+    if layout is None:  # Original manifests used a directory per pose.
+        pose = folder / stem
+        return pose / 'image.jpg', pose / 'metadata.json', pose / 'voltage.csv'
+    raise ValueError(f'알 수 없는 지점 저장 형식입니다. {layout}')
 
 
 @dataclass(frozen=True)
@@ -159,12 +167,14 @@ class PointWriter:
             raise FileExistsError(f"이미 수집한 지점입니다. 다시 수집하려면 새 데이터셋을 선택하세요. {self.target}")
         self.spec = spec
         self.path = Path(mkdtemp(prefix=self.target.name + '_partial_', dir=root))
+        (self.path / 'measurements').mkdir()
         self.off_v = None
         self.saved = 0
         self.measured = 0
         self.peak = None
         self.closed = False
-        _write_json(self.path / 'manifest.json', dict(spec=asdict(spec), settings=settings,
+        _write_json(self.path / 'manifest.json', dict(storage_layout=FLAT_IMAGE_LAYOUT,
+                    spec=asdict(spec), settings=settings,
                     phase_deg=spec.phase_deg, cell_count=spec.cell_count,
                     voltage_bounds=dict(zip(('pan_min', 'pan_max', 'tilt_min', 'tilt_max'),
                                             spec.voltage_bounds)),
@@ -175,7 +185,7 @@ class PointWriter:
             raise ValueError("OFF 측정을 이미 저장했거나 수집이 종료되었습니다.")
         folder = self.path / 'off'
         folder.mkdir()
-        _save_voltage(folder, stats, samples)
+        _save_voltage(folder / 'voltage.csv', stats, samples)
         _write_json(folder / 'metadata.json', stats)
         self.off_v = stats['mean_v']
 
@@ -200,18 +210,17 @@ class PointWriter:
         frame_light = meta.get('laser_gpio_level')
         if (not image_on or frame_light is not None) and frame_light != int(image_on):
             raise ValueError("사진의 레이저 상태가 해당 수집 모드와 다릅니다.")
-        key = _pose_key(pan, tilt)
-        folder = self.path / key
-        folder.mkdir()  # Exclusive creation also rejects duplicate poses.
+        image, metadata, voltage = _pose_files(self.path, pan, tilt, FLAT_IMAGE_LAYOUT)
+        with image.open('xb') as stream:  # Preserve the first capture for this pose.
+            stream.write(jpeg)
         if measured:
-            _save_voltage(folder, stats, samples)
-        (folder / 'image.jpg').write_bytes(jpeg)
+            _save_voltage(voltage, stats, samples)
         row = dict(point=self.spec.point, phase_deg=self.spec.phase_deg,
                    pan_deg=pan, tilt_deg=tilt, off_v=self.off_v,
                    on_v=stats['mean_v'] if measured else None,
                    net_v=stats['mean_v'] - self.off_v if measured else None,
-                   image=f'{key}/image.jpg', voltage_measured=measured, image_laser_on=image_on)
-        _write_json(folder / 'metadata.json', dict(row, frame=meta, voltage=stats))
+                   image=image.name, voltage_measured=measured, image_laser_on=image_on)
+        _write_json(metadata, dict(row, frame=meta, voltage=stats))
         with (self.path / 'summary.csv').open('a', encoding='utf-8', newline='') as stream:
             writer = csv.DictWriter(stream, fieldnames=list(row))
             if self.saved == 0:
@@ -255,17 +264,16 @@ def lookup_next(root, current_point, pan, tilt):
     if not folder.is_dir():
         partial = any(root.glob(folder.name + '_partial_*'))
         return dict(target, status='incomplete_point' if partial else 'missing_point')
-    spec = GridSpec(**_read_json(folder / 'manifest.json')['spec'])
+    manifest = _read_json(folder / 'manifest.json')
+    spec = GridSpec(**manifest['spec'])
     if not spec.contains(pan, tilt):
         return dict(target, status='out_of_view')
-    cell = folder / _pose_key(pan, tilt)
+    image, metadata, voltage = _pose_files(folder, pan, tilt, manifest.get('storage_layout'))
     measured = spec.measures_voltage(pan, tilt)
-    files = [cell / 'image.jpg', cell / 'metadata.json']
-    if measured:
-        files.append(cell / 'voltage.csv')
+    files = (image, metadata, voltage) if measured else (image, metadata)
     if any(not file.is_file() or not file.stat().st_size for file in files):
         return dict(target, status='missing_cell')
-    record = _read_json(cell / 'metadata.json')
+    record = _read_json(metadata)
     # Old manifests only have fully measured cells. Off-only photos require an
     # explicit marker so missing voltage files cannot become valid observations.
     if record.get('voltage_measured', True) is not measured:
@@ -273,4 +281,4 @@ def lookup_next(root, current_point, pan, tilt):
     if not measured and (record.get('image_laser_on') is not False or record.get('on_v') is not None
                          or record.get('net_v') is not None):
         return dict(target, status='missing_cell')
-    return dict(record, status='ok' if measured else 'photo_only', image=str(cell / 'image.jpg'))
+    return dict(record, status='ok' if measured else 'photo_only', image=str(image))

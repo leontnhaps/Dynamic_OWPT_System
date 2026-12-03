@@ -2,7 +2,7 @@ import csv
 import json
 import tempfile
 import unittest
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from common.trajectory_grid import GridSpec, PointWriter, VoltagePeak, lookup_next, read_point_peak
@@ -42,8 +42,21 @@ class TrajectoryGridTest(unittest.TestCase):
             run.add(-1, 0, b'duplicate', {}, {'mean_v': 9}, [(3, 9)])
         run.finish()
         self.assertTrue((failed.path / 'aborted.json').is_file())
+        self.assertEqual(json.loads((run.path / 'manifest.json').read_text())['storage_layout'],
+                         'flat_images_v1')
+        self.assertTrue((run.path / 'off' / 'voltage.csv').is_file())
+        self.assertEqual(json.loads((run.path / 'off' / 'metadata.json').read_text())['mean_v'], 2.1)
         with (run.path / 'summary.csv').open() as stream:
-            self.assertEqual(len(list(csv.DictReader(stream))), self.spec.cell_count)
+            rows = list(csv.DictReader(stream))
+        self.assertEqual(len(rows), self.spec.cell_count)
+        for row in rows:
+            stem = f"pan{row['pan_deg']}_tilt{row['tilt_deg']}"
+            self.assertEqual(row['image'], stem + '.jpg')
+            self.assertEqual((run.path / row['image']).read_bytes(), b'image')
+            self.assertFalse((run.path / stem).exists())
+            metadata = run.path / 'measurements' / (stem + '.json')
+            self.assertEqual(json.loads(metadata.read_text())['image'], row['image'])
+            self.assertTrue((run.path / 'measurements' / (stem + '.csv')).is_file())
         with self.assertRaises(FileExistsError):
             PointWriter(self.root, self.spec, {})
         observed = lookup_next(self.root, 72, -1, 0)
@@ -92,7 +105,7 @@ class TrajectoryGridTest(unittest.TestCase):
                 self.assertEqual(spec.voltage_cell_count, count)
                 self.assertEqual(sum(spec.measures_voltage(*pose) for pose in spec.poses()), count)
 
-    def test_legacy_quarter_cells_preserve_off_photos_and_only_measured_voltage(self):
+    def test_quarter_cells_preserve_off_photos_and_only_measured_voltage(self):
         spec = replace(self.spec, voltage_mode='center_quarter', pan_min=-2, pan_max=2)
         run = PointWriter(self.root, spec, {})
         run.baseline({'mean_v': 2.0}, [(1, 2.0)])
@@ -108,6 +121,8 @@ class TrajectoryGridTest(unittest.TestCase):
                 run.add(pan, tilt, b'center photo', off_image, {'mean_v': 1.5}, [(2, 1.5)])
             else:
                 run.add_photo(pan, tilt, b'outer photo', off_image)
+        with self.assertRaises(FileExistsError):
+            run.add_photo(-1, 0, b'duplicate', off_image)
         run.finish()
         self.assertEqual((run.saved, run.measured), (10, 1))
         self.assertEqual(read_point_peak(self.root, 1), VoltagePeak(0, 0, 1.5, -.5))
@@ -119,37 +134,48 @@ class TrajectoryGridTest(unittest.TestCase):
         self.assertEqual(outer['status'], 'photo_only')
         self.assertIs(outer['voltage_measured'], False)
         self.assertIsNone(outer['net_v'])
-        self.assertFalse(Path(outer['image']).with_name('voltage.csv').exists())
+        self.assertEqual(Path(outer['image']), run.path / 'pan-1_tilt0.jpg')
+        self.assertFalse((run.path / 'measurements' / 'pan-1_tilt0.csv').exists())
         self.assertEqual(Path(outer['image']).read_bytes(), b'outer photo')
         central = lookup_next(self.root, 72, 0, 0)
         self.assertEqual(central['status'], 'ok')
         self.assertIs(central['image_laser_on'], False)
         self.assertEqual(central['net_v'], -.5)
-        Path(central['image']).with_name('voltage.csv').unlink()
+        (run.path / 'measurements' / 'pan0_tilt0.csv').unlink()
         self.assertEqual(lookup_next(self.root, 72, 0, 0)['status'], 'missing_cell')
-        path = Path(outer['image']).with_name('metadata.json')
+        path = run.path / 'measurements' / 'pan-1_tilt0.json'
         saved = json.loads(path.read_text(encoding='utf-8'))
         saved.pop('voltage_measured')
         path.write_text(json.dumps(saved), encoding='utf-8')
         self.assertEqual(lookup_next(self.root, 72, -1, 0)['status'], 'missing_cell')
         self.assertEqual(lookup_next(self.root, 72, -3, 0)['status'], 'out_of_view')
 
-    def test_legacy_full_manifest_metadata_and_summary(self):
-        spec = replace(self.spec, pan_max=-1, tilt_max=0)
-        run = PointWriter(self.root, spec, {})
+    def test_flat_and_legacy_points_in_the_same_dataset(self):
+        # Build an old point independently of the current writer.
+        spec = replace(self.spec, pan_min=33, pan_max=33, tilt_min=-2, tilt_max=-2)
+        old = self.root / 'point_0001'
+        cell = old / 'pan33_tilt-2'
+        cell.mkdir(parents=True)
+        old_spec = asdict(spec)
+        old_spec.pop('voltage_mode')
+        (old / 'manifest.json').write_text(json.dumps(dict(spec=old_spec)), encoding='utf-8')
+        (cell / 'image.jpg').write_bytes(b'old image')
+        (cell / 'metadata.json').write_text(json.dumps(dict(
+            point=1, phase_deg=0, pan_deg=33, tilt_deg=-2, off_v=1, on_v=2, net_v=1,
+            image='pan33_tilt-2/image.jpg')), encoding='utf-8')
+        (cell / 'voltage.csv').write_text('elapsed_s,voltage_v\n0,2\n', encoding='utf-8')
+        (old / 'summary.csv').write_text('pan_deg,tilt_deg,on_v,net_v\n33,-2,2,1\n',
+                                         encoding='utf-8')
+
+        run = PointWriter(self.root, replace(spec, point=2), {})
         run.baseline({'mean_v': 1}, [(1, 1)])
-        run.add(-1, 0, b'old image', {'laser_gpio_level': 1}, {'mean_v': 2}, [(2, 2)])
+        run.add(33, -2, b'new image', {'laser_gpio_level': 1}, {'mean_v': 3}, [(2, 3)])
         run.finish()
-        path = run.path / 'manifest.json'
-        data = json.loads(path.read_text(encoding='utf-8'))
-        data['spec'].pop('voltage_mode')
-        path.write_text(json.dumps(data), encoding='utf-8')
-        path = run.path / 'pan-1_tilt0' / 'metadata.json'
-        data = json.loads(path.read_text(encoding='utf-8'))
-        for k in ('voltage_measured', 'image_laser_on'):
-            data.pop(k)
-        path.write_text(json.dumps(data), encoding='utf-8')
-        (run.path / 'summary.csv').write_text('pan_deg,tilt_deg,on_v,net_v\n-1,0,2,1\n',
-                                               encoding='utf-8')
-        self.assertEqual(lookup_next(self.root, 72, -1, 0)['status'], 'ok')
-        self.assertEqual(read_point_peak(self.root, 1), VoltagePeak(-1, 0, 2, 1))
+        for previous, image, on_v in [(72, cell / 'image.jpg', 2),
+                                      (1, run.path / 'pan33_tilt-2.jpg', 3)]:
+            with self.subTest(previous=previous):
+                observed = lookup_next(self.root, previous, 33, -2)
+                self.assertEqual(observed['status'], 'ok')
+                self.assertEqual(Path(observed['image']), image)
+                self.assertEqual(read_point_peak(self.root, observed['point']),
+                                 VoltagePeak(33, -2, on_v, on_v - 1))
