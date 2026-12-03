@@ -45,7 +45,7 @@ class ComparisonRun:
         temporary.replace(self.folder / 'summary.csv')
 
     def start(self, method, metadata, *, laser_on):
-        if method not in ('baseline', 'yolo', 'xyz') or self.trial_folder is not None:
+        if method not in ('baseline', 'yolo', 'xyz', 'current') or self.trial_folder is not None:
             raise ValueError('측정 방식을 확인하고 현재 측정을 먼저 종료하세요.')
         if type(laser_on) is not bool:
             raise ValueError('Tx에서 확인한 레이저 ON/OFF 상태가 필요합니다.')
@@ -157,7 +157,7 @@ class ComparisonRun:
             row['mean_v'] = statistics.mean(self.volts)
             row['sd_v'] = statistics.stdev(self.volts)
             baseline = row if row['method'] == 'baseline' else self.baselines.get(row['laser_on'])
-            if baseline is not None:
+            if baseline is not None and row['method'] != 'current':
                 row.update(baseline_trial_id=baseline['trial_id'], delta_v=row['mean_v'] - baseline['mean_v'])
         self._publish([*self.results[:-1], row])
         self.results[-1] = row

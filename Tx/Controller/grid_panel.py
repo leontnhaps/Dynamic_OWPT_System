@@ -35,7 +35,7 @@ class GridPanel(GridView):
             self.status.set(str(exc))
 
     def show_peak(self, point, peak, state):
-        self.peak_text.set(f'지점 {point} · {state} · 최대 ON 평균 {peak.on_v:.3f} V'
+        self.peak_text.set(f'지점 {point} · {state} · 측정 구역 내 최대 ON 평균 {peak.on_v:.3f} V'
                            f' · Tx Pan {peak.pan_deg}° / Tilt {peak.tilt_deg}°'
                            f' · ON−OFF {peak.net_v:+.3f} V')
 
@@ -165,15 +165,16 @@ class GridPanel(GridView):
         while time.monotonic() < due:
             yield
 
-    def measure(self, on):
-        seconds = self.on_s if on else self.off_s
+    def capture(self, on, *, measure_voltage=True):
+        seconds = (self.on_s if on else self.off_s) if measure_voltage else 0
         self.result = None
         began = time.monotonic()
-        self.voltage = GridVoltage(self.demo.rx, seconds)
+        self.voltage = GridVoltage(self.demo.rx, seconds) if measure_voltage else None
         photo = None
-        while self.result is None or photo is None:
+        while photo is None or (measure_voltage and self.result is None):
             if time.monotonic() > began + seconds + 5:
-                raise ValueError('Rx 전압 응답 또는 해당 명령각의 새 영상 수신 시간 초과')
+                raise ValueError('해당 명령각의 새 영상 또는 전압 응답 시간 초과' if measure_voltage
+                                 else '해당 명령각의 새 OFF 영상 수신 시간 초과')
             jpeg, meta, received, wall = self.app.current
             if received > began and meta.get('gpio_revision') == self.revision:
                 pose = (meta.get('servo_at_capture_start') or {}).get('commanded')
@@ -182,6 +183,13 @@ class GridPanel(GridView):
             yield
         self.voltage = None
         return photo, self.result
+
+    @staticmethod
+    def check_photo(jpeg):
+        with Image.open(io.BytesIO(jpeg)) as image:
+            if image.size != (CAMERA.width, CAMERA.height) or image.format != 'JPEG':
+                raise ValueError('촬영 영상의 해상도 또는 형식이 바뀌었습니다.')
+            image.load()
 
     def collect(self, spec, corner):
         self.status.set('레이저 OFF 및 Tx 서보 운용 범위 확인 중…')
@@ -201,6 +209,7 @@ class GridPanel(GridView):
             return
 
         writer = self.writer
+        off_photos = spec.voltage_mode == 'center_quarter'
         for i, (pan, tilt) in enumerate(spec.poses()):
             label = f'지점 {spec.point} · {i+1}/{spec.cell_count} · Tx ({pan}°, {tilt}°)'
             self.status.set(label + ' · OFF 이동 및 안정화')
@@ -208,26 +217,33 @@ class GridPanel(GridView):
             yield from self.settle_wait()
             if i == 0:
                 self.status.set(label + ' · OFF 기준 전압 측정 중')
-                _, baseline = yield from self.measure(False)
+                off_photo, baseline = yield from self.capture(False)
                 writer.baseline(*baseline)
                 self.live.set(f'OFF {writer.off_v:.3f} V')
-            self.status.set(label + ' · ON 촬영 및 전압 측정 중')
-            yield from self.request('laser', value=1)
-            yield from self.settle_wait()
-            (jpeg, meta), (stats, samples) = yield from self.measure(True)
-            yield from self.request('laser', value=0)
-            with Image.open(io.BytesIO(jpeg)) as image:
-                if image.size != (CAMERA.width, CAMERA.height) or image.format != 'JPEG':
-                    raise ValueError('촬영 영상의 해상도 또는 형식이 바뀌었습니다.')
-                image.load()
-            net = writer.add(pan, tilt, jpeg, meta, stats, samples)
-            self.show_peak(spec.point, writer.peak, f'{writer.saved}/{spec.cell_count}개 측정')
+            elif off_photos:
+                self.status.set(label + ' · 레이저 OFF 사진 수신 중')
+                off_photo, _ = yield from self.capture(False, measure_voltage=False)
+            if spec.measures_voltage(pan, tilt):
+                self.status.set(label + ' · ON 전압 측정 중')
+                yield from self.request('laser', value=1)
+                yield from self.settle_wait()
+                on_photo, (stats, samples) = yield from self.capture(True)
+                yield from self.request('laser', value=0)
+                jpeg, meta = off_photo if off_photos else on_photo
+                self.check_photo(jpeg)
+                net = writer.add(pan, tilt, jpeg, meta, stats, samples)
+                self.show_peak(spec.point, writer.peak, f'{writer.measured}/{spec.voltage_cell_count}개 측정')
+                self.live.set(f"OFF {writer.off_v:.3f} V   ON {stats['mean_v']:.3f} V   차이 {net:+.3f} V")
+            else:
+                jpeg, meta = off_photo
+                self.check_photo(jpeg)
+                writer.add_photo(pan, tilt, jpeg, meta)
+                self.live.set(f'Tx ({pan}°, {tilt}°) · OFF 사진 저장 · 전압 미측정')
             self.progress['value'] = i+1
-            self.live.set(f"OFF {writer.off_v:.3f} V   ON {stats['mean_v']:.3f} V   차이 {net:+.3f} V")
         writer.finish()
         self.writer = None
         self.show_peak(spec.point, writer.peak, '수집 완료')
-        self.status.set(f'{writer.saved}장 저장 완료 · 레이저 OFF 응답 확인 · {writer.path}')
+        self.status.set(f'사진 {writer.saved}장 · ON 전압 {writer.measured}개 저장 완료 · 레이저 OFF 응답 확인 · {writer.path}')
 
     def event(self, event):
         if not self.task:
@@ -281,7 +297,7 @@ class GridPanel(GridView):
             self.voltage = None
         if self.writer:
             if self.writer.peak is not None:
-                self.show_peak(self.writer.spec.point, self.writer.peak, f'중단 전 {self.writer.saved}개 측정')
+                self.show_peak(self.writer.spec.point, self.writer.peak, f'중단 전 {self.writer.measured}개 측정')
             else:
                 self.peak_text.set(f'지점 {self.writer.spec.point} · 저장된 ON 전압 없음')
             try:

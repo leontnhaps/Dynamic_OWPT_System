@@ -13,7 +13,7 @@ class GridView(ttk.Frame):
         super().__init__(parent, padding=6)
         self.app = app
         demo = app.angle_demo
-        defaults = dict(dataset='orbit01', point='1', step_deg='10',
+        defaults = dict(dataset='orbit01', point='1', step_deg='10', voltage_mode='center_quarter',
                         period_s=f'{PRIMARY_CONTROL_PERIOD_S:.3f}', settle_s='0.5',
                         off_s='10', on_s='1', pan_min='0', pan_max='0', tilt_min='0', tilt_max='0')
         self.fields = {key: tk.StringVar(self, value=value) for key, value in defaults.items()}
@@ -21,6 +21,7 @@ class GridView(ttk.Frame):
         self.live = tk.StringVar(self)
         self.peak_text = tk.StringVar(self)
         self.plan = tk.StringVar(self)
+        self.coverage = tk.StringVar(self)
         self._editable = []
 
         def row():
@@ -71,6 +72,14 @@ class GridView(ttk.Frame):
             title = f'{"최소" if p == "min" else "최대"} / {"최소" if t == "min" else "최대"}'
             button(angles, title, lambda p=p, t=t: self._preview_corner(p, t))
 
+        sampling = row()
+        ttk.Label(sampling, text='전압 측정 구역').pack(side='left', padx=(6, 3))
+        for label, value in (('중앙 (축별 약 1/4)', 'center_quarter'), ('전체', 'full')):
+            option = ttk.Radiobutton(sampling, text=label, value=value, variable=self.fields['voltage_mode'])
+            option.pack(side='left', padx=2)
+            self._editable.append(option)
+        ttk.Label(sampling, textvariable=self.coverage).pack(side='left', padx=8)
+
         timing = row()
         field(timing, '안정화 (s)', self.fields['settle_s'])
         field(timing, '지점별 OFF (s)', self.fields['off_s'])
@@ -115,7 +124,8 @@ class GridView(ttk.Frame):
             if not TX_OPERATING_LIMITS[lo] <= angles[lo] <= angles[hi] <= TX_OPERATING_LIMITS[hi]:
                 raise ValueError(f'Tx {axis.title()} 범위는 {TX_OPERATING_LIMITS[lo]}° ~ '
                                  f'{TX_OPERATING_LIMITS[hi]}° 안에서 최소, 최대 순서로 입력하세요.')
-        return GridSpec(point=point, step_deg=step, period_s=period, **angles)
+        return GridSpec(point=point, step_deg=step, period_s=period,
+                        voltage_mode=self.fields['voltage_mode'].get(), **angles)
 
     def _preview_corner(self, pan, tilt):
         try:
@@ -130,9 +140,15 @@ class GridView(ttk.Frame):
             settle, off, on = (float(self.fields[k].get()) for k in ('settle_s', 'off_s', 'on_s'))
             if not (0 <= settle <= 60 and 0.1 <= off <= 10 and 0.1 <= on <= 10):
                 raise ValueError
-            seconds = math.ceil(off + spec.cell_count * (on + 2 * settle))
+            measured = spec.voltage_cell_count
+            seconds = math.ceil(off + spec.cell_count * settle + measured * (on + settle))
+            p0, p1, t0, t1 = spec.voltage_bounds
+            image_light = 'OFF' if spec.voltage_mode == 'center_quarter' else 'ON'
+            self.coverage.set(f'전압 측정 Pan {p0}~{p1}° / Tilt {t0}~{t1}°'
+                              f' ({p1 - p0 + 1}×{t1 - t0 + 1}) · 사진은 모두 레이저 {image_light}에서 촬영')
             self.plan.set(f'{spec.point}/{spec.point_count} 지점 · 위상 {spec.phase_deg:g}° · '
-                          f'{spec.step_deg / spec.period_s:.2f}°/s · 1° 간격 {spec.cell_count}장 · '
-                          f'최소 {seconds // 60}분 {seconds % 60}초')
+                          f'{spec.step_deg / spec.period_s:.2f}°/s · 사진 {spec.cell_count}장 / '
+                          f'ON 전압 {measured}곳 · 최소 약 {seconds // 60}분 {seconds % 60}초')
         except (ValueError, OverflowError, ZeroDivisionError):
+            self.coverage.set('')
             self.plan.set('지점, 각도 범위, 측정 시간을 확인하세요.')

@@ -1,5 +1,6 @@
 """Run the grid state machine with device replies and temporary on-disk captures."""
 import io
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
@@ -16,7 +17,10 @@ from tests.test_ook_panel import Value
 from Tx.Controller.grid_panel import GridPanel
 
 
-class GridPanelFlow(unittest.TestCase):
+class GridPanelFixture(unittest.TestCase):
+    voltage_mode = 'full'
+    pan_max = 1
+
     def setUp(self):
         # On Windows the real monotonic clock may give adjacent simulated frames the same timestamp.
         self.now = 100.
@@ -30,7 +34,8 @@ class GridPanelFlow(unittest.TestCase):
         p.demo = Mock(owns_output=False, rx=Mock(port='rx'), target=Value('rx'), last_servo_pose=(103, 20))
         p.demo.tx_controls.light_level.return_value = 0
         p.fields = {k: Value(str(v)) for k, v in dict(
-            point=1, step_deg=5, period_s=.72, pan_min=0, pan_max=1, tilt_min=0, tilt_max=0,
+            point=1, step_deg=5, period_s=.72, pan_min=0, pan_max=self.pan_max, tilt_min=0, tilt_max=0,
+            voltage_mode=self.voltage_mode,
             dataset='test', settle_s=0, off_s=.1, on_s=.1).items()}
         p.live, p.status, p.peak_text = Value(), Value(), Value()
         p.lock = Mock()
@@ -49,6 +54,9 @@ class GridPanelFlow(unittest.TestCase):
         jpg = io.BytesIO()
         Image.new('RGB', size).save(jpg, 'JPEG')
         self.jpeg = jpg.getvalue()
+        off_jpg = io.BytesIO()
+        Image.new('RGB', size, 'blue').save(off_jpg, 'JPEG')
+        self.off_jpeg = off_jpg.getvalue()
         p.app = SimpleNamespace(servo=SimpleNamespace(pending=None, request=send),
                                 stationary=Mock(active=False, preparing=False),
                                 timing=Mock(active=False, preparing=False, profile=Mock(running=False)),
@@ -60,12 +68,13 @@ class GridPanelFlow(unittest.TestCase):
         self.reply('servo_status')
         self.reply('move')
 
-    def frame(self, pose, age=0):
+    def frame(self, pose, age=0, **overrides):
         meta = dict(session='test', simulated=False, requested=TX_CAMERA_SETTINGS,
                     laser_gpio_level=self.level, gpio_revision=self.revision, ir_gpio_level=0,
                     servo_at_capture_start=dict(commanded=pose))
+        meta.update(overrides)
         self.now += .01
-        self.panel.app.current = self.jpeg, meta, self.now-age, time.time_ns()
+        self.panel.app.current = self.jpeg if self.level else self.off_jpeg, meta, self.now-age, time.time_ns()
 
     def reply(self, action, level=None):
         p = self.panel
@@ -107,6 +116,8 @@ class GridPanelFlow(unittest.TestCase):
         p.tick()
         p.tick()
 
+
+class GridPanelFlow(GridPanelFixture):
     def test_two_cells_share_one_baseline_and_wait_for_fresh_images(self):
         p = self.panel
         self.measure(250)
@@ -114,14 +125,14 @@ class GridPanelFlow(unittest.TestCase):
         self.measure(500)
         self.assertIn('첫 ON 전압 측정 대기', p.peak_text.get())
         self.reply('laser', 0)
-        self.assertIn('1/2개 측정 · 최대 ON 평균 2.000 V · Tx Pan 0° / Tilt 0° · ON−OFF +1.000 V',
+        self.assertIn('1/2개 측정 · 측정 구역 내 최대 ON 평균 2.000 V · Tx Pan 0° / Tilt 0° · ON−OFF +1.000 V',
                       p.peak_text.get())
         self.reply('move')
         self.reply('laser', 1)
         self.measure(750)
         self.reply('laser', 0)
         self.assertIsNone(p.task)
-        completed = '지점 1 · 수집 완료 · 최대 ON 평균 3.000 V · Tx Pan 1° / Tilt 0° · ON−OFF +2.000 V'
+        completed = '지점 1 · 수집 완료 · 측정 구역 내 최대 ON 평균 3.000 V · Tx Pan 1° / Tilt 0° · ON−OFF +2.000 V'
         self.assertEqual(p.peak_text.get(), completed)
         p.peak_text.set('')
         p.show_saved_peak()
@@ -154,7 +165,71 @@ class GridPanelFlow(unittest.TestCase):
         self.measure(500)
         self.reply('laser', 0)
         p.stop_scan()
-        self.assertIn('중단 전 1개 측정 · 최대 ON 평균 2.000 V · Tx Pan 0° / Tilt 0°', p.peak_text.get())
+        self.assertIn('중단 전 1개 측정 · 측정 구역 내 최대 ON 평균 2.000 V · Tx Pan 0° / Tilt 0°', p.peak_text.get())
         p.show_saved_peak()
         self.assertEqual(p.peak_text.get(), '')
         self.assertIn('완료된 수집 기록이 없습니다', p.status.get())
+
+
+class CentralVoltageGridFlow(GridPanelFixture):
+    voltage_mode = 'center_quarter'
+    pan_max = 4
+
+    def capture_off(self):
+        p = self.panel
+        self.assertIsNone(p.voltage)
+        self.assertEqual(self.level, 0)
+        for pose, age, overrides in (
+                (dict(self.pose, command_id='previous'), 0, {}),
+                (self.pose, 1, {}),
+                (self.pose, 0, {'laser_gpio_level': 1}),
+                (self.pose, 0, {'gpio_revision': self.revision - 1})):
+            self.frame(pose, age, **overrides)
+            p.tick()
+            p.tick()
+            self.assertFalse(self.commands, 'Wrong or stale OFF frame advanced the scan')
+        self.frame(self.pose)
+        p.tick()
+        p.tick()
+
+    def test_all_five_photos_are_off_and_only_central_pan_is_measured(self):
+        p = self.panel
+        self.measure(250)  # First pose supplies the shared baseline and its OFF photograph.
+        for pan in range(1, 5):
+            self.reply('move')
+            self.assertEqual(self.pose['pan'], pan)
+            self.capture_off()
+            if pan == 2:
+                self.reply('laser', 1)
+                self.measure(750)
+                self.reply('laser', 0)
+                self.assertIn('1/1개 측정', p.peak_text.get())
+        self.assertIsNone(p.task, p.status.get())
+        self.assertFalse(self.commands)
+        self.assertEqual(self.revision, 3, 'Only initial OFF plus one ON/OFF pair expected')
+        calls = [c.args[0] for c in p.demo.rx.send.call_args_list]
+        self.assertEqual(calls.count(f'raw {VOLTAGE_SAMPLE_MS}'), 2)
+        self.assertIn('사진 5장 · ON 전압 1개', p.status.get())
+        self.assertIn('최대 ON 평균 3.000 V · Tx Pan 2° / Tilt 0°', p.peak_text.get())
+        for pan in range(5):
+            cell = lookup_next(p.dataset(), 72, pan, 0)
+            self.assertEqual(cell['status'], 'ok' if pan == 2 else 'photo_only')
+            self.assertEqual(Path(cell['image']).read_bytes(), self.off_jpeg)
+            self.assertEqual(cell['frame']['laser_gpio_level'], 0)
+            self.assertEqual(cell['net_v'], 2 if pan == 2 else None)
+
+    def test_stop_waiting_for_off_image_preserves_incomplete_point(self):
+        p = self.panel
+        self.measure(250)
+        self.reply('move')
+        self.assertIsNone(p.voltage)
+        folder = p.writer.path
+        p.stop_scan()
+        self.frame(self.pose)
+        p.tick()
+        self.assertFalse(self.commands)
+        self.assertEqual(self.level, 0)
+        self.assertEqual(self.revision, 1)
+        self.assertIsNone(p.task)
+        self.assertEqual(json.loads((folder/'aborted.json').read_text(encoding='utf-8'))['saved'], 1)
+        self.assertEqual(lookup_next(p.dataset(), 72, 0, 0)['status'], 'incomplete_point')

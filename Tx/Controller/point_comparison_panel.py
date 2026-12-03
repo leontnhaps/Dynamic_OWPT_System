@@ -16,7 +16,7 @@ from Tx.Controller.pv_comparison import ComparisonRun
 from Tx.Controller.station_tx_controls import StationTxControls
 
 
-METHODS = {'baseline': '원위치', 'xyz': '실측 XYZ', 'yolo': 'YOLO'}
+METHODS = {'baseline': '원위치', 'xyz': '실측 XYZ', 'yolo': 'YOLO', 'current': '현재 자세'}
 SERVO_SETTLE_S = 1.0
 MEASURING = ('pose_settle', 'light_before', 'voltage_window', 'light_after')
 SSH_MOVES = ('xyz_ssh', 'yolo_ssh')
@@ -244,7 +244,7 @@ class PointComparisonPanel(AngleDemoPanel):
         self.yolo_results_since = 0
         self.targets['yolo'].set('현재 지점 영상으로 계산 전')
         self.preview_xyz(station)
-        self.location.set(f'지점 {station["point_id"]} · Tx 조준 후 Rx (0°, 0°) 복귀')
+        self.location.set(f'지점 {station["point_id"]} · 현재 자세에서 전압을 측정할 수 있습니다.')
         self.show_results()
 
     def preview_xyz(self, station):
@@ -255,19 +255,26 @@ class PointComparisonPanel(AngleDemoPanel):
             self.targets['xyz'].set(str(exc))
 
     def tx_moved(self):
-        # A new aim starts a fresh comparison even at the same numbered point.
-        self.station_changed(force_new=True)
+        # Tx motion changes the optical conditions, but does not move the Rx servos.
+        if self.method is not None or self.phase in SSH_MOVES:
+            self.stop('동작 중에 Tx 조준이 변경됐습니다.')
+        self.run = self.station = self.station_view = None
+        self.yolo_results_since = 0
+        self.location.set('Tx 조준 변경 · 다음 측정부터 새 조준 조건으로 기록합니다.')
+        self.show_results()
 
     def ensure_station(self):
         snapshot = self.inputs.snapshot()
         view = self.current_view()
+        if self.run is not None:
+            if snapshot != self.station:
+                self.station_changed(force_new=True)
+            elif view != self.station_view:
+                self.tx_moved()
         if self.run is None:
             self.run = ComparisonRun(self.app.stage_dir('M6-4'), snapshot)
             self.station, self.station_view = snapshot, view
             self.show_results()
-        elif snapshot != self.station or view != self.station_view:
-            self.station_changed(force_new=True)
-            raise ValueError('Tx 조준 또는 지점이 바뀌었습니다. Rx (0°, 0°)에서 새 측정을 시작하세요.')
         return view
 
     def current_view(self):
@@ -286,7 +293,8 @@ class PointComparisonPanel(AngleDemoPanel):
             for index, row in enumerate(self.run.results):
                 if row.get('success') and (row['method'] != 'yolo' or index >= self.yolo_results_since):
                     completed[row['method'], row['laser_on']] = row['mean_v']
-            self.location.set(f'지점 {self.station["point_id"]} · {len(completed)}/6조건 측정 · '
+            comparisons = sum(method != 'current' for method, level in completed)
+            self.location.set(f'지점 {self.station["point_id"]} · {comparisons}/6개 비교 조건 측정 · '
                               f'{self.run.folder.parent.name}/{self.run.folder.name}')
         for key, var in self.results.items():
             levels = []
@@ -339,6 +347,12 @@ class PointComparisonPanel(AngleDemoPanel):
                                 pan=pan, tilt=tilt, estimate=estimate, pose_settings=station)
         if method == 'yolo':
             self.pose_source['tx_view'] = self.station_view
+        else:
+            # An XYZ calculation also works with no Tx camera. Keep its aim when available.
+            try:
+                self.pose_source['tx_view'] = self.current_view()
+            except ValueError:
+                self.pose_source['tx_view'] = None
         try:
             self.log_ssh_move('requested')
             # The existing XYZ SSH command accepts absolute angles from either estimator.
@@ -449,15 +463,18 @@ class PointComparisonPanel(AngleDemoPanel):
         started = False
         try:
             self.ready_action()
-            if not self.pose_method or self.last_servo_pose is None:
-                raise ValueError('먼저 Rx (0°, 0°) 복귀 또는 계산각 이동의 응답을 확인하세요.')
             view = self.ensure_station()
             level = self.tx_controls.light_level()
-            pan, tilt = self.last_servo_pose
-            self.run.start(self.pose_method, dict(tx_at_start=view, rx_pan_deg=pan, rx_tilt_deg=tilt,
-                           pose_source=self.pose_source, home=list(self.rx_home),
+            pan, tilt = self.last_servo_pose or (None, None)
+            method = self.pose_method if self.last_servo_pose and self.pose_method else 'current'
+            source = self.pose_source if method in ('xyz', 'yolo') else None
+            estimate_view = source.get('tx_view') if source else None
+            self.run.start(method, dict(tx_at_start=view, rx_pan_deg=pan, rx_tilt_deg=tilt,
+                           rx_command_confirmed=self.last_servo_pose is not None,
+                           tx_reaimed_since_estimate=view != estimate_view if estimate_view is not None else None,
+                           pose_source=source, home=list(self.rx_home),
                            servo_settle_s=SERVO_SETTLE_S), laser_on=bool(level))
-            self.method = self.pose_method
+            self.method = method
             self.begin('pose_settle')
             started = True
             self.measure_level = level
@@ -635,7 +652,9 @@ class PointComparisonPanel(AngleDemoPanel):
         if self.tx_controls and self.selected:
             self.tx_controls.tick()
             if hasattr(self, 'active_condition'):
-                method = METHODS.get(self.pose_method, '자세 미확인')
+                method = METHODS.get(self.pose_method, '현재 자세')
+                if self.last_servo_pose is None:
+                    method += ' (Rx 명령각 미확인)'
                 if self.pose_method and self.pose_source and self.pose_source.get('transport'):
                     method += ' (' + self.pose_source['transport'].upper() + ')'
                 light = {0: 'OFF', 1: 'ON'}.get(self.tx_controls.light, '미확인')

@@ -17,6 +17,7 @@ class GridSpec:
     pan_max: int
     tilt_min: int
     tilt_max: int
+    voltage_mode: str = 'full'  # Older manifests measured the entire grid.
 
     def __post_init__(self):
         if not 0 < self.step_deg <= 360 or not math.isfinite(360 / self.step_deg):
@@ -30,6 +31,8 @@ class GridSpec:
         for low, high in ((self.pan_min, self.pan_max), (self.tilt_min, self.tilt_max)):
             if type(low) is not int or type(high) is not int or low > high:
                 raise ValueError("각도 범위는 최솟값 ≤ 최댓값인 정수로 입력하세요.")
+        if self.voltage_mode not in ('full', 'center_quarter'):
+            raise ValueError("알 수 없는 전압 측정 구역입니다.")
 
     @property
     def point_count(self):
@@ -45,6 +48,28 @@ class GridSpec:
 
     def contains(self, pan, tilt):
         return self.pan_min <= pan <= self.pan_max and self.tilt_min <= tilt <= self.tilt_max
+
+    @property
+    def voltage_bounds(self):
+        if self.voltage_mode == 'full':
+            return self.pan_min, self.pan_max, self.tilt_min, self.tilt_max
+
+        def center(low, high):
+            size = high - low + 1
+            count = max(1, (size + 2) // 4)
+            start = low + (size - count) // 2
+            return start, start + count - 1
+
+        return (*center(self.pan_min, self.pan_max), *center(self.tilt_min, self.tilt_max))
+
+    @property
+    def voltage_cell_count(self):
+        pan_min, pan_max, tilt_min, tilt_max = self.voltage_bounds
+        return (pan_max - pan_min + 1) * (tilt_max - tilt_min + 1)
+
+    def measures_voltage(self, pan, tilt):
+        pan_min, pan_max, tilt_min, tilt_max = self.voltage_bounds
+        return pan_min <= pan <= pan_max and tilt_min <= tilt <= tilt_max
 
     def poses(self):
         pans = range(self.pan_min, self.pan_max + 1)
@@ -97,7 +122,9 @@ def read_point_peak(root, point):
     if not folder.is_dir():
         raise ValueError(f'지점 {point}의 완료된 수집 기록이 없습니다.')
     with (folder / 'summary.csv').open(encoding='utf-8', newline='') as stream:
-        peaks = map(VoltagePeak.from_row, csv.DictReader(stream))
+        # CSV uses True/False; legacy rows have no flag and always include voltage.
+        peaks = (VoltagePeak.from_row(row) for row in csv.DictReader(stream)
+                 if row.get('voltage_measured') != 'False')
         peak = max(peaks, key=lambda item: item.on_v, default=None)
     if peak is None:
         raise ValueError(f'지점 {point}에 저장된 전압이 없습니다.')
@@ -125,10 +152,14 @@ class PointWriter:
         self.path = Path(mkdtemp(prefix=self.target.name + '_partial_', dir=root))
         self.off_v = None
         self.saved = 0
+        self.measured = 0
         self.peak = None
         self.closed = False
         _write_json(self.path / 'manifest.json', dict(spec=asdict(spec), settings=settings,
-                    phase_deg=spec.phase_deg, cell_count=spec.cell_count))
+                    phase_deg=spec.phase_deg, cell_count=spec.cell_count,
+                    voltage_bounds=dict(zip(('pan_min', 'pan_max', 'tilt_min', 'tilt_max'),
+                                            spec.voltage_bounds)),
+                    voltage_cell_count=spec.voltage_cell_count))
 
     def baseline(self, stats, samples):
         if self.closed or self.off_v is not None:
@@ -140,20 +171,37 @@ class PointWriter:
         self.off_v = stats['mean_v']
 
     def add(self, pan, tilt, jpeg, meta, stats, samples):
+        if stats is None:
+            raise ValueError("ON 전압 측정값이 필요합니다.")
+        return self._save_cell(pan, tilt, jpeg, meta, stats, samples)
+
+    def add_photo(self, pan, tilt, jpeg, meta):
+        self._save_cell(pan, tilt, jpeg, meta, None, None)
+
+    def _save_cell(self, pan, tilt, jpeg, meta, stats, samples):
         pan, tilt = operator.index(pan), operator.index(tilt)
         if self.closed or self.off_v is None:
             raise ValueError("지점 수집을 시작하고 OFF 기준 전압을 먼저 저장하세요.")
         if not jpeg or not self.spec.contains(pan, tilt):
             raise ValueError("영상이 없거나 명령각이 지정한 범위 밖입니다.")
+        measured = stats is not None
+        if measured != self.spec.measures_voltage(pan, tilt):
+            raise ValueError("해당 각도의 전압 측정 설정과 저장하려는 자료가 다릅니다.")
+        image_on = self.spec.voltage_mode == 'full'
+        frame_light = meta.get('laser_gpio_level')
+        if (not image_on or frame_light is not None) and frame_light != int(image_on):
+            raise ValueError("사진의 레이저 상태가 해당 수집 모드와 다릅니다.")
         key = _pose_key(pan, tilt)
         folder = self.path / key
         folder.mkdir()  # Exclusive creation also rejects duplicate poses.
-        _save_voltage(folder, stats, samples)
+        if measured:
+            _save_voltage(folder, stats, samples)
         (folder / 'image.jpg').write_bytes(jpeg)
         row = dict(point=self.spec.point, phase_deg=self.spec.phase_deg,
                    pan_deg=pan, tilt_deg=tilt, off_v=self.off_v,
-                   on_v=stats['mean_v'], net_v=stats['mean_v'] - self.off_v,
-                   image=f'{key}/image.jpg')
+                   on_v=stats['mean_v'] if measured else None,
+                   net_v=stats['mean_v'] - self.off_v if measured else None,
+                   image=f'{key}/image.jpg', voltage_measured=measured, image_laser_on=image_on)
         _write_json(folder / 'metadata.json', dict(row, frame=meta, voltage=stats))
         with (self.path / 'summary.csv').open('a', encoding='utf-8', newline='') as stream:
             writer = csv.DictWriter(stream, fieldnames=list(row))
@@ -161,15 +209,18 @@ class PointWriter:
                 writer.writeheader()
             writer.writerow(row)
         self.saved += 1
-        if self.peak is None or row['on_v'] > self.peak.on_v:
-            self.peak = VoltagePeak.from_row(row)
+        if measured:
+            self.measured += 1
+            if self.peak is None or row['on_v'] > self.peak.on_v:
+                self.peak = VoltagePeak.from_row(row)
         return row['net_v']
 
     def finish(self, error=''):
         if self.closed:
             return
         if error:
-            _write_json(self.path / 'aborted.json', dict(error=error, saved=self.saved))
+            _write_json(self.path / 'aborted.json', dict(error=error, saved=self.saved,
+                                                       voltage_measured_count=self.measured))
         else:
             if self.saved != self.spec.cell_count:
                 raise ValueError("아직 수집하지 않은 각도가 있습니다.")
@@ -199,8 +250,18 @@ def lookup_next(root, current_point, pan, tilt):
     if not spec.contains(pan, tilt):
         return dict(target, status='out_of_view')
     cell = folder / _pose_key(pan, tilt)
-    files = (cell / 'image.jpg', cell / 'metadata.json', cell / 'voltage.csv')
+    measured = spec.measures_voltage(pan, tilt)
+    files = [cell / 'image.jpg', cell / 'metadata.json']
+    if measured:
+        files.append(cell / 'voltage.csv')
     if any(not file.is_file() or not file.stat().st_size for file in files):
         return dict(target, status='missing_cell')
     record = _read_json(cell / 'metadata.json')
-    return dict(record, status='ok', image=str(cell / 'image.jpg'))
+    # Old manifests only have fully measured cells. Off-only photos require an
+    # explicit marker so missing voltage files cannot become valid observations.
+    if record.get('voltage_measured', True) is not measured:
+        return dict(target, status='missing_cell')
+    if not measured and (record.get('image_laser_on') is not False or record.get('on_v') is not None
+                         or record.get('net_v') is not None):
+        return dict(target, status='missing_cell')
+    return dict(record, status='ok' if measured else 'photo_only', image=str(cell / 'image.jpg'))

@@ -308,6 +308,69 @@ class StationaryPointFlow(unittest.TestCase):
         self.assertIsNone(p.last_servo_pose)
         p.app.send.assert_not_called()
 
+    def test_reaim_after_yolo_ssh_measures_without_rx_move_or_old_baseline(self):
+        p = self.panel
+        self.home()
+        self.begin_voltage(1)
+        self.voltage_receipt()
+        self.gpio('-after', 1, 80)
+        old_run = p.run
+        p.move_to('yolo', ssh=True)
+        p.tick()
+        receipt = ssh_xyz_receipt(p.token, 108, 21)
+        p.on_rx(receipt)
+        original_view = dict(p.station_view)
+        p.tx_moved()
+        p.app.current[1]['servo_at_capture_start']['commanded'].update(command_id='new-aim', pan=14)
+        p.rx.send.reset_mock()
+        p.rx.move_xyz.reset_mock()
+        self.begin_voltage(1)
+        self.voltage_receipt(700)
+        self.gpio('-after', 1, 80)
+        p.rx.move_xyz.assert_not_called()
+        self.assertEqual([call.args[0] for call in p.rx.send.call_args_list], ['measure'])
+        self.assertNotEqual(old_run.folder, p.run.folder)
+        row = p.run.results[-1]
+        self.assertEqual((row['method'], row['success'], row['pose_transport']), ('yolo', True, 'ssh'))
+        self.assertIsNone(row['baseline_trial_id'])
+        self.assertIsNone(row['delta_v'])
+        folder = p.run.folder / row['trial_id']
+        settings = json.loads((folder / 'manifest.json').read_text(encoding='utf-8'))['settings']
+        self.assertEqual((settings['rx_pan_deg'], settings['rx_tilt_deg']), (108, 21))
+        self.assertEqual(settings['pose_source']['tx_view'], original_view)
+        self.assertEqual(settings['pose_source']['servo_writes'], receipt['servo_writes'])
+        self.assertEqual(settings['tx_at_start']['command_id'], 'new-aim')
+        self.assertTrue(settings['tx_reaimed_since_estimate'])
+        self.assertEqual((folder / 'frame.jpg').read_bytes(), b'PV snapshot')
+
+    def test_unknown_rx_angle_still_saves_current_voltage(self):
+        p = self.panel
+        self.begin_voltage(0)
+        self.voltage_receipt()
+        self.gpio('-after', 0, 80)
+        row = p.run.results[-1]
+        self.assertEqual((row['method'], row['success'], row['mean_v']), ('current', True, 1.0))
+        self.assertIsNone(row['rx_pan_deg'])
+        self.assertIsNone(row['rx_tilt_deg'])
+        self.assertIsNone(row['delta_v'])
+        self.assertIn('0/6', p.location.get())
+        p.rx.move_xyz.assert_not_called()
+
+    def test_measure_adopts_tx_change_seen_only_in_preview_on_first_click(self):
+        p = self.panel
+        self.home()
+        self.begin_voltage(1)
+        self.voltage_receipt()
+        self.gpio('-after', 1, 80)
+        old = p.run
+        p.move_xyz_ssh()
+        p.on_rx(ssh_xyz_receipt(p.token, 103, 24))
+        p.app.current[1]['servo_at_capture_start']['commanded'].update(command_id='new-aim', tilt=10)
+        self.begin_voltage(1)
+        self.assertNotEqual(p.run.folder, old.folder)
+        self.assertEqual((p.method, p.pose_source['tx_view']['tilt'], p.station_view['tilt']),
+                         ('xyz', 8, 10))
+
     def test_direct_xyz_never_confirms_partial_mismatched_or_timed_out_writes(self):
         p = self.panel
         self.select_point_three()
@@ -346,7 +409,7 @@ class StationaryPointFlow(unittest.TestCase):
 
     def test_six_independent_windows_never_switch_output_or_move_pose(self):
         p = self.panel
-        for method in METHODS:
+        for method in ('baseline', 'xyz', 'yolo'):
             if method == 'baseline':
                 self.home()
             else:
@@ -386,11 +449,8 @@ class StationaryPointFlow(unittest.TestCase):
         old = p.run
         p.station_changed()
         self.assertFalse(old.results[-1]['success'])
-        p.measure()
-        self.assertIsNone(p.run)
-        self.assertIsNone(p.pose_method)
-        self.home()
         self.begin_voltage(1)
+        self.assertEqual(p.method, 'current')
         self.assertNotEqual(old.folder, p.run.folder)
         p.app.current[1]['servo_at_capture_start']['commanded']['command_id'] = 'aim2'
         p.tick()
